@@ -570,3 +570,58 @@ def test_claims_helpers(lm, tc, cfg, tmp_path):
 def test_nodes_to_dict_groups_by_layer():
     d = nodes_to_dict(np.array([0, 0, 1, 2]), np.array([5, 6, 7, 8]), np.array([0, 2, 3]))
     assert {k: v.tolist() for k, v in d.items()} == {0: [5], 1: [7], 2: [8]}
+
+
+def test_claims_adapter_stamps(cfg, tmp_path):
+    """Claims results are tied to the task adapter they were computed with, and the pinned adapter is restored."""
+    from types import SimpleNamespace
+
+    from hagd.claims import Claims, file_stamp, stamp_model
+    from hagd.config import Cfg, deep_merge
+    from hagd.hub import Hub, Stages
+
+    assert stamp_model("claims/c1/gpt2-small/mod_arith") == "gpt2-small"
+    assert stamp_model("claims/c3/orig/gpt2-small/factual_qa") == "gpt2-small"
+    assert stamp_model("claims/c5/gpt2-small/pool24") == "gpt2-small"
+    assert stamp_model("claims/c4/ablations/mod_arith/full/s0", "pythia-1.4b") == "pythia-1.4b"
+    assert stamp_model("claims/c9/gpt2-small/parity/circuit") is None  # trains its own adapter from scratch
+    assert stamp_model("claims/c10") is None and stamp_model("gpt2-small/adapter") is None
+
+    rev_dir = tmp_path / "revision"
+    rev_dir.mkdir()
+    for name, text in (("adapter.json", '{"recipe": 1}'), ("adapter.safetensors", "weights"), ("DONE.json", '{"protocol": 2}')):
+        (rev_dir / name).write_text(text)
+    pushed = []
+
+    class FakeHub(Hub):
+        def fetch_revision(self, rel_file, revision):
+            p = rev_dir / rel_file.split("/")[-1]
+            return p if p.exists() else None
+
+        def push(self, rel, *a, **k):
+            pushed.append(rel)
+            return True
+
+    run = tmp_path / "run"
+    hub = FakeHub("x/y", run, "t", enabled=False)
+    cl = Claims.__new__(Claims)
+    cl.cfg, cl.stages, cl.run_dir = cfg, Stages(run, hub), run
+    cl.pipe = SimpleNamespace(hub=hub)
+    cl._target, cl._pinned, cl._stale = {}, set(), set()
+    ad = run / "m" / "adapter"
+    ad.mkdir(parents=True)
+    (ad / "adapter.json").write_text('{"recipe": 1}')
+    rel = "claims/c1/m/mod_arith"
+    cl.save(rel, {"status": "ok"})
+    assert cl.done(rel) and cl.stages.result(rel)["adapter_stamp"] == file_stamp(ad / "adapter.json")
+    (ad / "adapter.json").write_text('{"recipe": 2}')  # the adapter was replaced: the result is out of date
+    assert not cl.done(rel) and cl.load(rel) is None
+
+    # with a pinned revision the replaced adapter is restored (locally and on the Hub) and the result is current again
+    cl.cfg = Cfg.wrap(deep_merge(cfg.to_dict(), {"claims": {"adapter_revision": "abc123"}}))
+    cl.ensure_adapter("m")
+    assert (ad / "adapter.json").read_text() == '{"recipe": 1}' and (ad / "adapter.safetensors").read_text() == "weights"
+    assert [r for r in pushed if r.endswith("/adapter")] == ["m/adapter"] and cl.done(rel)
+    cl._pinned.clear()
+    cl.ensure_adapter("m")  # already the pinned adapter: nothing to do
+    assert [r for r in pushed if r.endswith("/adapter")] == ["m/adapter"]

@@ -24,8 +24,11 @@ the main replication is never modified.
 
 from __future__ import annotations
 
+import hashlib
 import math
+import shutil
 import time
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -38,6 +41,7 @@ from .baselines.sparse_probing import l1_logistic, sequence_labels
 from .config import MODEL_REGISTRY, Cfg, deep_merge, for_model
 from .data.tasks import task_batches
 from .extract import TaskData, extract_circuit, make_evaluator
+from .hub import DONE
 from .fourier import fourier_analysis
 from .gnn import CircuitGNN, heuristic_scores, leaf_auc, make_sample, train_gnn
 from .hierarchy import build_hierarchy
@@ -51,6 +55,24 @@ from .utils import free_memory, is_oom, load_json, log, peak_memory_gb, reset_pe
 AT_CHANCE = 0.1  # same rule as the pipeline: accuracy below chance + 10% of the remaining range
 EXPERIMENTS = ("c10", "c1", "c3", "c5", "c6", "c9", "c11", "c12", "c4", "c7", "c8")
 TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "parity"]
+# Results that depend on a model's stored task adapter: experiment -> position of the model key in the stage path.
+# (c9 / c11 / c12 train their own adapter from a fresh LoRA; c4/gnn, c7 and c10 use no model's adapter directly.)
+STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2}
+
+
+def stamp_model(rel: str, ablation_model: str | None = None) -> str | None:
+    """The model whose stored task adapter the claims result at ``rel`` was computed with (None: no such model)."""
+    parts = rel.strip("/").split("/")
+    if len(parts) < 3 or parts[0] != "claims":
+        return None
+    if parts[1] == "c4" and parts[2] == "ablations":
+        return ablation_model
+    i = STAMPED.get(parts[1])
+    return parts[i] if i is not None and len(parts) > i else None
+
+
+def file_stamp(path: Path | None) -> str | None:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16] if path is not None and Path(path).exists() else None
 
 
 def above_chance(acc, chance) -> bool:
@@ -129,6 +151,9 @@ class Claims:
             raise ValueError(f"unknown experiments {sorted(unknown)}; known: {EXPERIMENTS}")
         self.seed = int(cfg.seed)
         self._samples = None
+        self._target: dict[str, str | None] = {}  # model -> stamp of the adapter at claims.adapter_revision
+        self._pinned: set[str] = set()
+        self._stale: set[str] = set()
 
     # ================================================================ helpers
     def c(self, key: str | None = None):
@@ -142,16 +167,71 @@ class Claims:
         rel = f"{key}/circuits/{task}/{name}"
         return load_json(self.run_dir / rel / "circuit.json") if self.stages.done(rel) else None
 
+    # ---------------------------------------------------------------- task adapters
+    def adapter_stamp(self, key: str) -> str | None:
+        """Stamp of the adapter results for ``key`` must have been made with (None: no requirement)."""
+        rev = self.c().get("adapter_revision")
+        if rev:
+            if self._target.get(key) is None:
+                self._target[key] = file_stamp(self.pipe.hub.fetch_revision(f"{key}/adapter/adapter.json", str(rev)))
+            if self._target[key] is not None:
+                return self._target[key]
+        return self.local_stamp(key)
+
+    def local_stamp(self, key: str) -> str | None:
+        """Stamp of the adapter in the local run directory: the one a model opened now actually uses."""
+        return file_stamp(self.run_dir / key / "adapter" / "adapter.json")
+
+    def ensure_adapter(self, key: str) -> None:
+        """Make the local (and Hub) adapter of ``key`` the one at ``claims.adapter_revision``."""
+        rev = self.c().get("adapter_revision")
+        if not rev or key in self._pinned:
+            return
+        want = self.adapter_stamp(key)
+        have = self.local_stamp(key)
+        if want is None or want == have:
+            if want is None:
+                log.warning("%s: no adapter at Hub revision %s; using the stored one", key, str(rev)[:12])
+            self._pinned.add(key)
+            return
+        rel = f"{key}/adapter"
+        got = {name: self.pipe.hub.fetch_revision(f"{rel}/{name}", str(rev)) for name in ("adapter.safetensors", "adapter.json", DONE)}
+        if any(p is None for p in got.values()):
+            raise RuntimeError(f"{key}: could not fetch the adapter at Hub revision {rev}")
+        d = self.stages.dir(rel)
+        for name, p in got.items():
+            shutil.copyfile(p, d / name)
+        log.info("%s: restored the task adapter the main run was built with (Hub revision %s; replaced %s)", key,
+                 str(rev)[:12], have or "nothing")
+        self.pipe.hub.push(rel, f"{self.pipe.hub.prefix}: {rel} restored to the main run's adapter", checkpoints=True)
+        self._pinned.add(key)
+
     def done(self, rel: str) -> bool:
-        return self.stages.done(rel)
+        if not self.stages.done(rel):
+            return False
+        key = stamp_model(rel, self.c().ablation_model)
+        want = self.adapter_stamp(key) if key else None
+        if want is None:
+            return True
+        got = self.stages.result(rel).get("adapter_stamp")
+        if got != want:
+            if rel not in self._stale:
+                self._stale.add(rel)
+                log.info("claims %s is out of date (made with another task adapter of %s): left out and redone", rel, key)
+            return False
+        return True
 
     def load(self, rel: str) -> dict | None:
         p = self.run_dir / rel / "result.json"
         return load_json(p) if self.done(rel) and p.exists() else None
 
     def save(self, rel: str, record: dict, meta: dict | None = None, checkpoints: bool = False) -> None:
+        meta = dict(meta or {})
+        key = stamp_model(rel, self.c().ablation_model)
+        if key:
+            meta["adapter_stamp"] = self.local_stamp(key)
         save_json(self.stages.dir(rel) / "result.json", record)
-        self.stages.finish(rel, meta or {}, checkpoints)
+        self.stages.finish(rel, meta, checkpoints)
 
     def guard(self, rel: str, fn):
         return self.pipe._guard(rel, fn)
@@ -181,7 +261,13 @@ class Claims:
         return cache[k]
 
     def open(self, key: str) -> ModelContext | None:
-        return self.pipe._open(key, self.tasks(key))
+        try:
+            self.ensure_adapter(key)
+        except Exception as err:  # noqa: BLE001
+            log.error("claims %s: %s", key, err)
+            return None
+        # never retrain: every claims result must use the adapter the main run's graphs were built with
+        return self.pipe._open(key, self.tasks(key), retrain_stale_adapter=False)
 
     def gnn(self, key: str, retrained: bool = False) -> CircuitGNN | None:
         if retrained:
@@ -632,7 +718,8 @@ class Claims:
                 continue
 
             def body(key=key, rel=rel):
-                ctx = ModelContext(self.pipe, key, self.tasks(key))
+                self.ensure_adapter(key)
+                ctx = ModelContext(self.pipe, key, self.tasks(key), retrain_stale_adapter=False)
                 try:
                     m = ctx.cfg
                     cfg2 = Cfg.wrap(deep_merge(m.to_dict(), {"transcoder": {
@@ -641,7 +728,7 @@ class Claims:
                     train_transcoders(ctx.lm, cfg2, self.stages, rel, list(ctx.tasks.values()), True, self.seed)
                     ev = load_json(self.run_dir / rel / "eval.json")
                     log.info("c8 %s: unexplained variance %.3f with %.1fM tokens", key, ev["mean_fvu"], ev["tokens_seen"] / 1e6)
-                    self.stages.finish(rel, ev, checkpoints=True)
+                    self.stages.finish(rel, {**ev, "adapter_stamp": self.local_stamp(key)}, checkpoints=True)
                 finally:
                     ctx.close()
 
@@ -760,6 +847,6 @@ class Claims:
 
         self.pipe.hub.flush_pending()
         self.pipe.hub.pull_matching((".json",))
-        out = build_claims_report(self.run_dir, self.cfg)
+        out = build_claims_report(self.run_dir, self.cfg, current=self.done)
         self.pipe.hub.push("claims/report")
         log.info("claims report written to %s", out)

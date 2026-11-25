@@ -322,6 +322,11 @@ DEFAULTS: dict[str, Any] = {
         "transcoder_models": ["pythia-1.4b", "pythia-6.9b", "llama-13b"],
         "transcoder_token_factor": 4,
         "transcoder_minutes": 240,
+        # Hub commit holding the task adapters the main replication's graphs and circuits were built with.
+        # The claims run always uses exactly those adapters (restoring them if the Hub copy was replaced) and
+        # stamps every model-specific result with the adapter it used; results with another stamp are redone.
+        # None = use the stored adapter as it is.
+        "adapter_revision": None,
     },
     "model_overrides": {},
 }

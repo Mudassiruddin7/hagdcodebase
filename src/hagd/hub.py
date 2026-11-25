@@ -137,6 +137,19 @@ class Hub:
         log.info("hub: restored %d result file(s) from earlier sessions", n)
         return n
 
+    def fetch_revision(self, rel_file: str, revision: str) -> Path | None:
+        """Download ``<rel_file>`` as it was at ``revision`` (a commit of the dataset repo); None if absent."""
+        if not self.enabled:
+            return None
+        from huggingface_hub import hf_hub_download
+
+        try:
+            return Path(hf_hub_download(self.repo_id, f"{self.prefix}/{rel_file}", repo_type="dataset", revision=revision,
+                                        local_dir=str(self.run_dir / ".hub_mirror" / revision[:12]), token=self.token))
+        except Exception as e:  # noqa: BLE001
+            log.warning("hub: %s at revision %s unavailable (%s)", rel_file, revision[:12], str(e)[:200])
+            return None
+
     # ---------------------------------------------------------------- push
     def _upload(self, rel: str, message: str | None, checkpoints: bool) -> bool:
         local = self.run_dir / rel
