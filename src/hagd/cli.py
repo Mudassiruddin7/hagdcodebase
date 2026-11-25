@@ -47,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     profiles = sorted(p.stem for p in CONFIG_DIR.glob("*.yaml"))
     ap = argparse.ArgumentParser(prog="hagd", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "report", "status"):
+    for name in ("run", "report", "status", "claims"):
         p = sub.add_parser(name)
         p.add_argument("--profile", default="smoke", help=f"profile name ({', '.join(profiles)}) or path to a YAML file")
         p.add_argument("--run-name", default=None)
@@ -55,13 +55,29 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--repo-id", default=None, help="Hugging Face dataset repo for artifacts")
         p.add_argument("--no-hub", action="store_true", help="keep everything local")
         p.add_argument("--set", nargs="*", metavar="KEY=VALUE", help="override config values, e.g. transcoder.num_tokens=5e6")
-        if name == "run":
+        if name in ("run", "claims"):
             p.add_argument("--models", nargs="*", default=None, help="restrict to these model keys")
+        if name == "run":
             p.add_argument("--phases", nargs="*", default=None, choices=PHASES)
+        if name == "claims":
+            from .claims import EXPERIMENTS
+
+            p.add_argument("--experiments", nargs="*", default=None, choices=EXPERIMENTS,
+                           help="claims experiments to run (default: claims.experiments)")
+            p.add_argument("--report-only", action="store_true", help="only rebuild the claims report from stored results")
     args = ap.parse_args(argv)
     cfg = load_config(args.profile, _overrides(args))
-    if args.cmd == "run" and args.models:
+    if args.cmd in ("run", "claims") and args.models:
         cfg["models"] = [m for m in cfg.models if m in args.models] or list(args.models)
+    if args.cmd == "claims":
+        from .claims import Claims
+
+        runner = Claims(cfg, args.experiments)
+        if args.report_only:
+            runner.report()
+        else:
+            runner.run()
+        return 0
     pipe = Pipeline(cfg)
     if args.cmd == "run":
         pipe.run(args.phases, None)

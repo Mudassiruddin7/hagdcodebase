@@ -125,11 +125,11 @@ class ModelContext:
 
 
 class Pipeline:
-    def __init__(self, cfg: Cfg) -> None:
+    def __init__(self, cfg: Cfg, log_name: str = "pipeline.log") -> None:
         self.cfg = cfg
         self.run_dir = Path(cfg.output_dir) / cfg.run_name
         self.run_dir.mkdir(parents=True, exist_ok=True)
-        setup_logging(self.run_dir / "logs" / "pipeline.log")
+        setup_logging(self.run_dir / "logs" / log_name)
         self.device = pick_device(cfg.device)
         self.hub = Hub(cfg.hub.repo_id, self.run_dir, cfg.run_name, bool(cfg.hub.enabled), bool(cfg.hub.upload_checkpoints))
         self.hub.ensure_repo()

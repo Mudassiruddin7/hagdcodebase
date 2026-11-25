@@ -270,6 +270,59 @@ DEFAULTS: dict[str, Any] = {
     },
     "fourier": {"enabled": True, "n_examples": 2048},
     "complexity": {"sizes": [32, 64, 128, 256, 512, 1024, 2048], "trials": 3},
+    # Experiments aimed at the paper's claims the main run did not reproduce (hagd.claims).  They keep the
+    # paper's definitions and lift limits the main run imposed for compute reasons.  Results: runs/<run>/claims/.
+    "claims": {
+        "experiments": ["c10", "c1", "c3", "c5", "c6", "c9", "c11", "c12", "c4", "c7", "c8"],
+        # C1: circuits under the paper's own criterion, minimised (Eq. 2 with Eq. 9 ordering)
+        # [paper] Eq. 10 at theta = 0.9, on accuracy above chance: identical to Eq. 10 on the algorithmic tasks
+        # (chance ~ 0); on 2/4-way tasks it stops near-empty circuits passing on chance-level accuracy.
+        # (The main run used the stricter "combined" criterion with a loss-gap condition.)
+        "criterion": "ratio_cc",
+        "epsilon": 1.0e9,  # every feature is a removal candidate; the sufficiency floor theta decides (Eq. 2)
+        "prune_rounds": 4,
+        "prune_minutes": 30,  # per circuit
+        "prune_minutes_by_task": {"mod_arith": 60},  # the circuit-size claim is about modular arithmetic
+        "n_val": 384,  # larger than the main run's 96: minimising against a small split overfits it
+        "n_test": 512,
+        # C3: HAGD vs attribution patching (and others) at equal node budgets; AP as a fast approximation
+        "c3_tasks": ["mod_arith", "factual_qa"],
+        "budgets": [16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
+        "ap_mass": 0.9,  # "approximate" AP circuit: smallest set holding 90% of the total |AP| mass
+        # C4: GNN retrained leave-one-model-out on the validated C1 circuits; Table V with CIs
+        "pass2_skip": ["llama-70b"],
+        "ablation_model": "pythia-1.4b",
+        "ablation_tasks": ["mod_arith", "factual_qa"],
+        "ablation_seeds": 2,
+        "ablation_n_test": 1024,
+        "ablation_prune_minutes": 10,
+        # C5: ACDC with larger candidate pools, and the memory / time of ACDC at the full pool
+        "acdc_sweep_models": ["gpt2-small", "gpt2-medium"],
+        "acdc_pools": [24, 48, 96],
+        "acdc_minutes": 30,
+        "acdc_probe_pools": [64, 128, 256, 512],
+        # C6: exhaustive search with a validation split it cannot overfit
+        "exhaustive_models": ["gpt2-small"],
+        "exhaustive_n_val": 512,
+        "exhaustive_minutes": 120,
+        # C9 / C11 / C12: task adapters the main run lacked
+        "parity_models": ["gpt2-small", "gpt2-medium", "gpt2-large"],
+        "language_adapter_models": ["gpt2-large"],
+        "language_adapter_tasks": ["winogrande", "hellaswag"],
+        "fourier_models": ["gpt2-small", "pythia-1.4b"],
+        "fourier_train_frac": 0.4,  # of all (a, b) pairs: the rest must be solved by generalisation
+        "fourier_weight_decay": 1.0,
+        "fourier_steps": 8000,
+        "adapter_steps": 6000,
+        "adapter_minutes": 45,
+        # C7: Eq. 11 on the C1 circuits (+ labelled variants)
+        "transfer_pairs": None,  # None = transfer.pairs
+        "transfer_core_k": 64,
+        # C8: transcoders with more tokens for the models with the most unexplained variance
+        "transcoder_models": ["pythia-1.4b", "pythia-6.9b", "llama-13b"],
+        "transcoder_token_factor": 4,
+        "transcoder_minutes": 240,
+    },
     "model_overrides": {},
 }
 

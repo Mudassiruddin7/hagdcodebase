@@ -391,6 +391,9 @@ def test_criterion_rejects_empty_circuit_near_chance():
     assert Criterion("ratio", full, empty)(empty) > 0.9
     assert c(empty) == pytest.approx(0.0)
     assert c(full) == pytest.approx(1.0)
+    cc = Criterion("ratio_cc", full, empty, chance=0.5)  # Eq. 10 on accuracy above chance
+    assert cc(empty) == pytest.approx(0.0) and cc(full) == pytest.approx(1.0)
+    assert Criterion("ratio_cc", {"acc": 1.0}, {"acc": 0.0}, chance=0.0)({"acc": 0.9}) == pytest.approx(0.9)  # = Eq. 10
 
 
 def test_necessity_prune_only_tests_the_tail():
@@ -521,6 +524,47 @@ def test_adapter_training_with_gradient_checkpointing_and_low_memory_lora(cfg):
     meta = finetune_adapter(lm, [get_task("sorting", c.data)], c, 0)
     assert meta["gradient_checkpointing"] and meta["steps"] == 6
     assert not lm.model.training and not lm.model.is_gradient_checkpointing
+
+
+def test_claims_helpers(lm, tc, cfg, tmp_path):
+    from hagd.claims import key_frequency_stats, subcircuit, supernode_circuit
+    from hagd.claims_report import PEND, build_claims_report
+    from hagd.utils import load_json
+
+    rec = {"nodes": [{"vertex": v} for v in (5, 7, 9, 11)], "edges": [[0, 1, 1.0], [1, 2, 1.0], [2, 3, 1.0], [0, 3, 1.0]]}
+    sub = subcircuit(rec, [5, 9, 11])
+    assert [n["vertex"] for n in sub["nodes"]] == [5, 9, 11] and sub["edges"] == [[1, 2, 1.0], [0, 2, 1.0]]
+
+    _, batches = _batches(lm, cfg)
+    g, _ = build_graph(FeatureModel(lm, tc), batches, cfg.attribution, "tiny", "mod_arith")
+    hier = build_hierarchy(g.n, g.edge_src, g.edge_dst, g.edge_w, 3, 8, order_hint=g.node_layer)
+    keep = np.unique(np.concatenate([g.edge_src[:12], g.edge_dst[:12]]))
+    local = {int(v): i for i, v in enumerate(keep)}
+    circ = {"nodes": [{"vertex": int(v)} for v in keep],
+            "edges": [[local[int(s)], local[int(d)], 1.0] for s, d in zip(g.edge_src[:12], g.edge_dst[:12])]}
+    pseudo, anchors = supernode_circuit(circ, g, hier, 1)
+    assert anchors.shape == (g.anchors.shape[0], len(pseudo["nodes"]))
+    if pseudo["edges"]:  # a circuit compared with itself transfers perfectly at the supernode level too
+        assert transfer_coefficient(pseudo, anchors, 3, pseudo, anchors, 3, 0.0)["tau"] == pytest.approx(1.0)
+
+    from hagd.claims_report import _meets
+
+    # the validity checks of the preservation claims
+    good = {"chance": 0.0, "metrics": {"preservation": 0.95, "acc_full": 1.0, "acc_circuit": 0.95, "preservation_empty": 0.01}}
+    chance_level = {"chance": 0.5, "metrics": {"preservation": 0.96, "acc_full": 0.52, "acc_circuit": 0.50, "preservation_empty": 0.96}}
+    free = {"chance": 0.5, "metrics": {"preservation": 0.95, "acc_full": 0.80, "acc_circuit": 0.76, "preservation_empty": 0.94}}
+    assert _meets(good, 0.9)
+    assert not _meets(chance_level, 0.9)  # raw Eq. 10 met by a coin flip
+    assert not _meets(free, 0.9)  # an empty circuit already scores 0.94: the task cannot test the circuit
+
+    ks = key_frequency_stats({"features": [{"fourier_structured": True, "top_frequency": f} for f in (1, 1, 14, 14, 14, 35)]})
+    assert ks["structured"] == 6 and ks["share_frequency_ge_2"] == pytest.approx(4 / 6)
+
+    out = build_claims_report(tmp_path, cfg)  # nothing has run: every claim pending, nothing passes
+    rows = load_json(out / "claims.json")
+    assert {r["#"] for r in rows} >= set(range(1, 16)) - {16, 17}
+    assert all(r["Verdict"] != "✅" for r in rows)
+    assert sum(r["Verdict"] == PEND for r in rows) >= 12
 
 
 def test_nodes_to_dict_groups_by_layer():

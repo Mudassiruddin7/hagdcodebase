@@ -64,7 +64,8 @@ def make_evaluator(fm: FeatureModel, stats: FeatureStats, graph: AttributionGrap
 
 def make_criterion(data: TaskData, evaluate, cfg) -> Criterion:
     """The fidelity criterion on the validation split (needs the empty-circuit run for normalisation)."""
-    return Criterion(str(cfg.search.get("criterion", "combined")), data.full_val, evaluate(np.zeros(0, dtype=np.int64)))
+    return Criterion(str(cfg.search.get("criterion", "combined")), data.full_val, evaluate(np.zeros(0, dtype=np.int64)),
+                     float(data.task.chance))
 
 
 def verify_edges(fm: FeatureModel, graph: AttributionGraph, nodes: np.ndarray, batches: list[TaskBatch], acfg) -> dict:
@@ -156,11 +157,16 @@ def extract_circuit(fm: FeatureModel, graph: AttributionGraph, stats: FeatureSta
                                             int(scfg.max_nodes), float(scfg.growth), graph.n)
         t_search = time.time() - t1
         t2 = time.time()
-        nodes, prune = necessity_prune(nodes, evaluate, crit, float(vcfg.epsilon), float(scfg.theta), int(vcfg.rounds),
-                                      vcfg.get("max_tests"))
+        if reached or vcfg.get("prune_unreached", True):
+            nodes, prune = necessity_prune(nodes, evaluate, crit, float(vcfg.epsilon), float(scfg.theta), int(vcfg.rounds),
+                                          vcfg.get("max_tests"), vcfg.get("max_minutes"))
+        else:  # theta out of reach: minimising |C| (Eq. 2) has no feasible target, so the best prefix is kept as is
+            prune = {"removed": 0, "deltas": {}, "rounds": 0, "out_of_time": False}
         edges = verify_edges(fm, graph, nodes, data.val, cfg.attribution)
         t_valid = time.time() - t2
         info.update({"reached_theta": bool(reached), "trace": trace, "pruned": int(prune["removed"]),
+                     "prefix_nodes": int(len(nodes) + prune["removed"]), "prune_rounds": prune.get("rounds"),
+                     "prune_out_of_time": prune.get("out_of_time"),
                      "criterion": crit.kind, "val_score": float(crit(evaluate(nodes))),
                      "necessity_deltas": prune["deltas"]})
     n_c = int(len(nodes))
