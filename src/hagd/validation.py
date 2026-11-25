@@ -30,12 +30,18 @@ class Criterion:
       accuracies is ~1), so the search also has to recover the loss gap.
     """
 
-    def __init__(self, kind: str, full: dict, empty: dict) -> None:
-        assert kind in ("ratio", "normalized", "combined")
-        self.kind, self.full, self.empty = kind, full, empty
+    def __init__(self, kind: str, full: dict, empty: dict, chance: float = 0.0) -> None:
+        assert kind in ("ratio", "ratio_cc", "normalized", "combined")
+        self.kind, self.full, self.empty, self.chance = kind, full, empty, float(chance)
 
     def ratio(self, res: dict) -> float:
         return res["acc"] / self.full["acc"] if self.full["acc"] > 0 else 0.0
+
+    def ratio_cc(self, res: dict) -> float:
+        """Eq. 10 on accuracy above chance.  Identical to Eq. 10 when chance is ~0 (the algorithmic tasks);
+        on 2- and 4-way tasks it stops near-empty circuits from passing on chance-level accuracy."""
+        gap = self.full["acc"] - self.chance
+        return (res["acc"] - self.chance) / gap if gap > 1e-9 else 0.0
 
     def normalized(self, res: dict) -> float:
         gap = self.empty["loss"] - self.full["loss"]
@@ -44,23 +50,37 @@ class Criterion:
     def __call__(self, res: dict) -> float:
         if self.kind == "ratio":
             return self.ratio(res)
+        if self.kind == "ratio_cc":
+            return self.ratio_cc(res)
         if self.kind == "normalized":
             return self.normalized(res)
         return min(self.ratio(res), self.normalized(res))
 
 
 def necessity_prune(nodes: np.ndarray, evaluate: Callable[[np.ndarray], dict], score: Callable[[dict], float],
-                    epsilon: float, theta: float, rounds: int = 2, max_tests: int | None = None) -> tuple[np.ndarray, dict]:
+                    epsilon: float, theta: float, rounds: int = 2, max_tests: int | None = None,
+                    max_minutes: float | None = None) -> tuple[np.ndarray, dict]:
     """Remove features whose individual ablation does not raise the task loss by epsilon (Eq. 9),
     as long as the circuit keeps its fidelity score.
 
     ``nodes`` must be in ranking order (most likely circuit member first).  Eq. 9 costs one model
-    run per feature, so with ``max_tests`` only the last ``max_tests`` features are tested."""
+    run per feature, so with ``max_tests`` only the last ``max_tests`` features are tested, and with
+    ``max_minutes`` testing stops once the time budget is spent (the circuit found so far, which
+    still meets the floor, is kept).  A very large ``epsilon`` makes every feature a removal
+    candidate, so the sufficiency floor alone decides: the greedy form of Eq. 2."""
+    import time
+
+    t0 = time.time()
+
+    def out_of_time() -> bool:
+        return max_minutes is not None and (time.time() - t0) / 60 > float(max_minutes)
+
     nodes = np.asarray(nodes, dtype=np.int64)
-    n_evals, removed_total, deltas_last = 0, 0, {}
+    n_evals, removed_total, deltas_last, rounds_done = 0, 0, {}, 0
     for _ in range(max(1, rounds)):
-        if len(nodes) <= 1:
+        if len(nodes) <= 1 or out_of_time():
             break
+        rounds_done += 1
         base = evaluate(nodes)
         n_evals += 1
         base_score = score(base)
@@ -68,8 +88,10 @@ def necessity_prune(nodes: np.ndarray, evaluate: Callable[[np.ndarray], dict], s
         deltas = np.full(len(nodes), np.inf)
         start = 0 if not max_tests else max(0, len(nodes) - int(max_tests))
         for i in range(start, len(nodes)):
+            if out_of_time():
+                break
             deltas[i] = evaluate(np.delete(nodes, i))["loss"] - base["loss"]  # Eq. 9
-        n_evals += len(nodes) - start
+            n_evals += 1
         deltas_last = {int(v): float(d) for v, d in zip(nodes, deltas) if np.isfinite(d)}
         cand = np.argsort(deltas, kind="stable")
         cand = cand[deltas[cand] < epsilon]
@@ -89,7 +111,8 @@ def necessity_prune(nodes: np.ndarray, evaluate: Callable[[np.ndarray], dict], s
             break
         nodes = np.delete(nodes, cand[:lo])
         removed_total += lo
-    return nodes, {"evaluations": n_evals, "removed": removed_total, "deltas": deltas_last}
+    return nodes, {"evaluations": n_evals, "removed": removed_total, "deltas": deltas_last, "rounds": rounds_done,
+                   "out_of_time": out_of_time()}
 
 
 def sufficiency_report(fm, stats, graph, nodes: np.ndarray, batches, full: dict, vcfg, seed: int = 0) -> dict:

@@ -96,7 +96,36 @@ mudassiruddin/hagd
     ├── <model>/labels/<task>/     exhaustive-search circuits used as GNN labels
     ├── gnn/                       GNN weights and held-out AUROC
     ├── analysis/                  transfer coefficients, complexity study
-    └── report/                    Table II–VI as CSV, Fig. 2–4 as PNG, summary.json
+    ├── report/                    Table II–VI as CSV, Fig. 2–4 as PNG, summary.json
+    └── claims/                    the claims experiments below; claims/report/ holds the verdict table
+```
+
+## Claims experiments
+
+`hagd claims` (notebook: `notebooks/hagd_claims.py`) runs targeted experiments for each paper claim
+the main replication did not reproduce. They reuse the main run's stored adapters, transcoders and
+attribution graphs, keep the paper's definitions, and lift limits the main run imposed for compute
+reasons. Every verdict comes from a rule written in `src/hagd/claims_report.py` before the results
+existed, applied to held-out examples the searches never saw.
+
+| Experiment | Claim (row) | What changes vs. the main run |
+|---|---|---|
+| c10 | Theorem 1 (1, 2) | operation counts and search-only time on the real attribution graphs |
+| c1 | preservation, size, sufficiency (3–6, 8, 9) | the paper's Eq. 10 at θ = 0.9 (on accuracy above chance), then Eq. 2 minimised with Eq. 9 until no feature can go; 4× larger validation splits |
+| c3 | attribution patching vs. HAGD (11) | equal node budgets, and AP as a fast approximation without causal validation |
+| c4 | ablations (11, 12) | GNN retrained leave-one-model-out on the validated c1 circuits; Table V with paired 95% CIs |
+| c5 | ACDC (13, 14) | 2–8× larger candidate pools; memory and time of ACDC at the full pool |
+| c6 | exhaustive search (15) | 512 validation examples (it overfit 96), paper criterion |
+| c7 | transfer (10) | Eq. 11 on the smaller c1 circuits, plus two labelled variants |
+| c8 | unexplained variance (16) | 4× transcoder tokens for the three weakest models |
+| c9 | parity (9) | parity-only adapters for GPT-2 |
+| c11 | GPT-2 Large language rows (7) | task adapters so the model is no longer at chance |
+| c12 | Fourier structure (18) | adapter trained on 40% of the (a, b) pairs, so it must generalise |
+
+```bash
+hagd claims --profile molab                    # everything, resumable
+hagd claims --profile molab --experiments c1 c3
+hagd claims --profile molab --report-only       # rebuild the verdict table
 ```
 
 ## Choices the paper leaves open

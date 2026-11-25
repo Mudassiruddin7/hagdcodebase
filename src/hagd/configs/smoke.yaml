@@ -24,3 +24,34 @@ ablations: {model: pythia-70m, tasks: [mod_arith]}
 transfer: {pairs: [], tasks: [mod_arith]}
 fourier: {n_examples: 400}
 complexity: {sizes: [32, 64, 128, 256], trials: 2}
+claims:  # every claims experiment, on tiny budgets (exercises the code, not the claims)
+  prune_rounds: 2
+  prune_minutes: 1
+  n_val: 32
+  n_test: 48
+  c3_tasks: [mod_arith]
+  budgets: [8, 16, 32, 64]
+  pass2_skip: []
+  ablation_model: pythia-70m
+  ablation_tasks: [mod_arith]
+  ablation_seeds: 1
+  ablation_n_test: 64
+  ablation_prune_minutes: 0.5
+  acdc_sweep_models: [pythia-70m]
+  acdc_pools: [4, 8]
+  acdc_minutes: 2
+  acdc_probe_pools: [8, 16, 64]
+  exhaustive_models: [pythia-70m]
+  exhaustive_n_val: 48
+  exhaustive_minutes: 2
+  parity_models: [pythia-70m]
+  language_adapter_models: [pythia-70m]
+  language_adapter_tasks: [factual_qa]  # smoke has no WinoGrande; same code path
+  fourier_models: [pythia-70m]
+  fourier_steps: 300
+  adapter_steps: 300
+  adapter_minutes: 4
+  transfer_pairs: [[pythia-70m, pythia-70m]]  # self-pair: Eq. 11 must give tau = 1
+  transcoder_models: [pythia-70m]
+  transcoder_token_factor: 1.2
+  transcoder_minutes: 4
