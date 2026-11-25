@@ -49,7 +49,7 @@ PHASES = ["labels", "gnn", "circuits", "transfer", "complexity", "report"]
 class ModelContext:
     """A loaded model with its adapter, transcoders and tokenised task data."""
 
-    def __init__(self, pipe: "Pipeline", key: str, task_names: list[str]) -> None:
+    def __init__(self, pipe: "Pipeline", key: str, task_names: list[str], retrain_stale_adapter: bool = True) -> None:
         self.pipe, self.key = pipe, key
         self.cfg = for_model(pipe.cfg, key)
         self.stages = pipe.stages
@@ -58,6 +58,9 @@ class ModelContext:
         self.lm = LM.load(model_spec(pipe.cfg, key), pipe.device, self.cfg.get("quantization"))
         self.data: dict[str, TaskData] = {}
         self._tc: dict[bool, CrossLayerTranscoder] = {}
+        # False: always use the stored adapter, whatever its recipe.  Experiments that build on a finished model's
+        # graphs must use the adapter those graphs were made with.
+        self.retrain_stale_adapter = retrain_stale_adapter
         self._prepare_adapter()
 
     # ---------------------------------------------------------------- adapter
@@ -70,9 +73,9 @@ class ModelContext:
         adapter = attach_lora(self.lm, int(a.rank), float(a.alpha))
         if self.stages.done(rel) and (self.stages.run_dir / rel / "adapter.safetensors").exists():
             meta = load_json(self.stages.run_dir / rel / "adapter.json")
-            if meta.get("recipe", 1) == ADAPTER_RECIPE:
+            if meta.get("recipe", 1) == ADAPTER_RECIPE or not self.retrain_stale_adapter:
                 adapter.load(self.stages.run_dir / rel)
-                log.info("%s: adapter restored (val acc %s)", self.key, meta.get("val_acc"))
+                log.info("%s: adapter restored (recipe %s, val acc %s)", self.key, meta.get("recipe", 1), meta.get("val_acc"))
                 return
             # Only models that are not finished get here (finished ones are never loaded), so retraining an
             # old-recipe adapter cannot change results that were already computed with it.
@@ -557,9 +560,9 @@ class Pipeline:
             self.hub.push_file_to_root(card, "README.md", f"results summary ({self.cfg.run_name})")
 
     # ================================================================ driver
-    def _open(self, key: str, tasks: list[str]) -> ModelContext | None:
+    def _open(self, key: str, tasks: list[str], retrain_stale_adapter: bool = True) -> ModelContext | None:
         try:
-            ctx = ModelContext(self, key, tasks)
+            ctx = ModelContext(self, key, tasks, retrain_stale_adapter)
             ctx.transcoder(True)
             return ctx
         except KeyboardInterrupt:

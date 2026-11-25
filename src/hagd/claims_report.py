@@ -29,8 +29,15 @@ def _done(d: Path) -> bool:
     return p.exists() and load_json(p).get("protocol") == PROTOCOL
 
 
+# Set by build_claims_report: rel -> whether a finished claims result is still current (e.g. made with the
+# task adapter the main run used).  Results that are not are left out, exactly as if they were missing.
+_CURRENT = None
+
+
 def _load(run_dir: Path, rel: str, name: str = "result.json"):
     d = run_dir / rel
+    if _CURRENT is not None and rel.startswith("claims/") and _done(d) and not _CURRENT(rel):
+        return None
     return load_json(d / name) if _done(d) and (d / name).exists() else None
 
 
@@ -481,9 +488,14 @@ def _md(rows: list[dict], cols: list[str]) -> str:
     return "\n".join(out) + "\n"
 
 
-def build_claims_report(run_dir: Path, cfg) -> Path:
+def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
+    global _CURRENT
     run_dir = Path(run_dir)
-    D = collect(run_dir, cfg)
+    _CURRENT = current
+    try:
+        D = collect(run_dir, cfg)
+    finally:
+        _CURRENT = None
     rows = verdicts(D, cfg)
     out = run_dir / "claims" / "report"
     out.mkdir(parents=True, exist_ok=True)

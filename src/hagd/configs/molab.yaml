@@ -83,3 +83,7 @@ model_overrides:
 claims:
   n_val: 384
   n_test: 512
+  # "results summary (molab)", 2026-11-22: the final state of the main replication.  The first claims session
+  # (old code) retrained gpt2-small's recipe-1 adapter and replaced it on the Hub; this pins every model back
+  # to the adapter its main-run graphs, transcoders and circuits were built with.
+  adapter_revision: "3e28d2c7807fef0d4507db794e28929565fbf110"
