@@ -55,6 +55,18 @@ class TaskBatch:
         return TaskBatch(self.input_ids.to(device), self.attention_mask.to(device), self.target_mask.to(device),
                          self.labels.to(device), self.n_choices, self.kind, self.meta)
 
+    def split(self, parts: int) -> list["TaskBatch"]:
+        """The batch as up to ``parts`` consecutive sub-batches of whole examples (all choices of an example together)."""
+        n = self.n_examples
+        parts = max(1, min(int(parts), n))
+        if parts == 1:
+            return [self]
+        k = self.input_ids.shape[0] // n  # rows per example: n_choices (1 for generative tasks)
+        bounds = [round(i * n / parts) for i in range(parts + 1)]
+        return [TaskBatch(self.input_ids[s * k:e * k], self.attention_mask[s * k:e * k], self.target_mask[s * k:e * k],
+                          self.labels[s:e], self.n_choices, self.kind, self.meta[s:e])
+                for s, e in zip(bounds[:-1], bounds[1:]) if e > s]
+
     def token_mask(self) -> torch.Tensor:
         """Positions that carry real content: not padding and not the BOS token."""
         m = self.attention_mask.bool().clone()

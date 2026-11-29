@@ -208,22 +208,30 @@ def finetune_adapter(lm, tasks: list[Task], cfg, seed: int = 0) -> dict:
     return {"steps": step, "best_step": best["step"], "seconds": time.time() - t0, "history": history,
             "val_acc": {"step": best["step"], **best["accs"]}, "last_step": history[-1] if history else {},
             "rank": int(a.rank), "lr": float(a.lr), "tasks": [t.name for t in tasks],
-            "gradient_checkpointing": checkpointing,
+            "gradient_checkpointing": checkpointing, "grad_accum": max(1, int(a.get("grad_accum", 1))),
             "full_domain_tasks": full_domain, "train_batches": {n: len(bs) for n, bs in train.items()}}
 
 
 def _train_loop(lm, a, train, val, names, order, rng, opt, sched, params, adapter, best, history, steps, t0):
     """The optimisation loop of ``finetune_adapter``; returns the last step and the best checkpoint."""
     step = 0
+    # Gradient accumulation: the same batch (and so the same optimisation) in ``grad_accum`` chunks of whole
+    # examples, for batches whose activations do not fit at once (HellaSwag: 4 long choices per example).
+    accum = max(1, int(a.get("grad_accum", 1)))
     for step in range(1, steps + 1):
         name = names[(step - 1) % len(names)]
         if not order[name]:
             order[name] = list(train[name])
             rng.shuffle(order[name])
-        b = order[name].pop().to(lm.device)
-        loss = score_batch(lm.logits(b.input_ids, b.attention_mask), b)["loss"].mean()
+        b = order[name].pop()
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        total = 0.0
+        for part in b.split(accum):
+            part = part.to(lm.device)
+            per_example = score_batch(lm.logits(part.input_ids, part.attention_mask), part)["loss"]
+            (per_example.sum() / b.n_examples).backward()  # sums to the gradient of the batch mean
+            total += float(per_example.detach().sum())
+        loss = total / b.n_examples
         torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
         sched.step()
