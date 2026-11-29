@@ -788,7 +788,8 @@ class Claims:
                     self.adapter_experiment(ctx, "c9", "parity")
                 if "c11" in exps and key in c.language_adapter_models:
                     for task in c.language_adapter_tasks:
-                        self.adapter_experiment(ctx, "c11", task)
+                        self.adapter_experiment(ctx, "c11", task,
+                                                adapt_over={"grad_accum": int(c.get("language_adapter_grad_accum", 1))})
                 if "c12" in exps and key in c.fourier_models:
                     p = int(ctx.cfg.data.mod_p)
                     self.adapter_experiment(ctx, "c12", "mod_arith",

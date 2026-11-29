@@ -519,10 +519,10 @@ def test_adapter_training_with_gradient_checkpointing_and_low_memory_lora(cfg):
     assert torch.allclose(lm.logits(ids), ref, atol=1e-5)
 
     c = Cfg.wrap(deep_merge(cfg.to_dict(), {"adapt": {"steps": 6, "eval_every": 3, "batch_size": 8, "max_minutes": 5,
-                                                      "gradient_checkpointing": True},
+                                                      "gradient_checkpointing": True, "grad_accum": 2},
                                             "data": {"n_train": 24, "n_val": 8}}))
     meta = finetune_adapter(lm, [get_task("sorting", c.data)], c, 0)
-    assert meta["gradient_checkpointing"] and meta["steps"] == 6
+    assert meta["gradient_checkpointing"] and meta["steps"] == 6 and meta["grad_accum"] == 2
     assert not lm.model.training and not lm.model.is_gradient_checkpointing
 
 
@@ -625,3 +625,38 @@ def test_claims_adapter_stamps(cfg, tmp_path):
     cl._pinned.clear()
     cl.ensure_adapter("m")  # already the pinned adapter: nothing to do
     assert [r for r in pushed if r.endswith("/adapter")] == ["m/adapter"]
+
+
+def test_grad_accum_matches_full_batch(lm, cfg):
+    """Splitting a batch into chunks of whole examples gives the full batch's loss gradient."""
+    from hagd.adapt import attach_lora
+    from hagd.data.tasks import score_batch
+
+    batch = encode_examples(lm, get_task("ioi", cfg.data).make("train", 6, 0), "multiple_choice", 6, 48)[0]
+    parts = batch.split(4)
+    assert len(parts) == 4 and sum(p.n_examples for p in parts) == 6
+    assert torch.equal(torch.cat([p.labels for p in parts]), batch.labels)
+    assert all(p.input_ids.shape[0] == p.n_examples * batch.n_choices for p in parts)
+    adapter = attach_lora(lm, 4, 4.0)
+    adapter.enabled = True
+    params = adapter.parameters()
+    saved = adapter.state_dict()
+    with torch.no_grad():
+        for m in adapter.modules.values():
+            m.B.normal_(0, 0.02)
+
+    def grads(chunks):
+        for p in params:
+            p.grad = None
+        for part in chunks:
+            (score_batch(lm.logits(part.input_ids, part.attention_mask), part)["loss"].sum() / batch.n_examples).backward()
+        return [p.grad.detach().clone() for p in params]
+
+    try:
+        whole, split = grads([batch]), grads(parts)
+        assert all(torch.allclose(a, b, atol=1e-5, rtol=1e-4) for a, b in zip(whole, split))
+    finally:
+        for p in params:
+            p.grad = None
+        adapter.load_state_dict(saved)
+        adapter.enabled = False

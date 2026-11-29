@@ -169,6 +169,7 @@ DEFAULTS: dict[str, Any] = {
         "weight_decay": 0.05,
         "steps": 3000,
         "batch_size": 64,
+        "grad_accum": 1,  # >1: each batch in this many chunks (same optimisation, less activation memory)
         "eval_every": 250,
         "target_acc": 0.99,
         "max_minutes": 30,
@@ -309,6 +310,8 @@ DEFAULTS: dict[str, Any] = {
         "parity_models": ["gpt2-small", "gpt2-medium", "gpt2-large"],
         "language_adapter_models": ["gpt2-large"],
         "language_adapter_tasks": ["winogrande", "hellaswag"],
+        # HellaSwag on GPT-2 Large: 64 examples x 4 long choices did not fit in 96 GB (OOM at the first step)
+        "language_adapter_grad_accum": 4,
         "fourier_models": ["gpt2-small", "pythia-1.4b"],
         "fourier_train_frac": 0.4,  # of all (a, b) pairs: the rest must be solved by generalisation
         "fourier_weight_decay": 1.0,
