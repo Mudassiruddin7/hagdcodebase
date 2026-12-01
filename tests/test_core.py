@@ -578,7 +578,7 @@ def test_claims_adapter_stamps(cfg, tmp_path):
 
     from hagd.claims import Claims, file_stamp, stamp_model
     from hagd.config import Cfg, deep_merge
-    from hagd.hub import Hub, Stages
+    from hagd.hub import Hub, Stages, content_id
 
     assert stamp_model("claims/c1/gpt2-small/mod_arith") == "gpt2-small"
     assert stamp_model("claims/c3/orig/gpt2-small/factual_qa") == "gpt2-small"
@@ -587,19 +587,38 @@ def test_claims_adapter_stamps(cfg, tmp_path):
     assert stamp_model("claims/c9/gpt2-small/parity/circuit") is None  # trains its own adapter from scratch
     assert stamp_model("claims/c10") is None and stamp_model("gpt2-small/adapter") is None
 
-    rev_dir = tmp_path / "revision"
+    rev_dir = tmp_path / "revision"  # the pinned revision's adapter (and an empty transcoder listing)
     rev_dir.mkdir()
     for name, text in (("adapter.json", '{"recipe": 1}'), ("adapter.safetensors", "weights"), ("DONE.json", '{"protocol": 2}')):
         (rev_dir / name).write_text(text)
-    pushed = []
+    main = {"m/adapter/adapter.json": '{"recipe": 2}', "m/adapter/adapter.safetensors": "retrained",
+            "m/adapter/DONE.json": '{"protocol": 2}'}  # the Hub's current copy: replaced by a retrain
+    pushed, fetched = [], []
+
+    def cid(text, lfs):
+        f = tmp_path / "cid.tmp"
+        f.write_text(text)
+        return content_id(f, "sha256:" if lfs else "git:")
 
     class FakeHub(Hub):
-        def fetch_revision(self, rel_file, revision):
-            p = rev_dir / rel_file.split("/")[-1]
-            return p if p.exists() else None
+        def tree(self, rel, revision="main"):
+            if not rel.endswith("/adapter"):
+                return {}
+            if revision == "main":
+                return {f: cid(t, f.endswith(".safetensors")) for f, t in main.items()}
+            return {f"{rel}/{q.name}": cid(q.read_text(), q.suffix == ".safetensors") for q in rev_dir.iterdir()}
+
+        def fetch_revision(self, rel_file, revision):  # a fresh download (ensure_adapter moves it into place)
+            fetched.append(rel_file)
+            q = tmp_path / "dl" / rel_file
+            q.parent.mkdir(parents=True, exist_ok=True)
+            q.write_text((rev_dir / rel_file.split("/")[-1]).read_text())
+            return q
 
         def push(self, rel, *a, **k):
             pushed.append(rel)
+            if rel in main:
+                main[rel] = (run / rel).read_text()
             return True
 
     run = tmp_path / "run"
@@ -617,14 +636,64 @@ def test_claims_adapter_stamps(cfg, tmp_path):
     (ad / "adapter.json").write_text('{"recipe": 2}')  # the adapter was replaced: the result is out of date
     assert not cl.done(rel) and cl.load(rel) is None
 
-    # with a pinned revision the replaced adapter is restored (locally and on the Hub) and the result is current again
+    # pinned: the local copy is checked by content - here adapter.json was replaced and the weights are missing
+    # (a report pulls JSON only) - and fixed from the revision; the Hub's replaced copy is put back
     cl.cfg = Cfg.wrap(deep_merge(cfg.to_dict(), {"claims": {"adapter_revision": "abc123"}}))
     cl.ensure_adapter("m")
     assert (ad / "adapter.json").read_text() == '{"recipe": 1}' and (ad / "adapter.safetensors").read_text() == "weights"
-    assert [r for r in pushed if r.endswith("/adapter")] == ["m/adapter"] and cl.done(rel)
+    assert sorted(fetched) == ["m/adapter/DONE.json", "m/adapter/adapter.json", "m/adapter/adapter.safetensors"]
+    assert sorted(pushed[-2:]) == ["m/adapter/adapter.json", "m/adapter/adapter.safetensors"] and cl.done(rel)
+    assert main["m/adapter/adapter.safetensors"] == "weights"
+    n_fetched, n_pushed = len(fetched), len(pushed)
     cl._pinned.clear()
-    cl.ensure_adapter("m")  # already the pinned adapter: nothing to do
-    assert [r for r in pushed if r.endswith("/adapter")] == ["m/adapter"]
+    cl.ensure_adapter("m")  # already the pinned files, locally and on the Hub: nothing to do
+    assert len(fetched) == n_fetched and len(pushed) == n_pushed
+
+
+def test_stage_done_fetches_missing_files_and_c3_redo(cfg, tmp_path):
+    """A stage holding DONE.json without its data is completed from the Hub; a 'no circuit' record made while c1
+    had failed is redone once c1 exists."""
+    from types import SimpleNamespace
+
+    from hagd.claims import Claims
+    from hagd.hub import Hub, Stages, content_id
+
+    f = tmp_path / "hello.txt"
+    f.write_bytes(b"hello" + bytes([10]))  # "hello" and a newline
+    assert content_id(f, "git:") == "git:ce013625030ba8dba906f756967f9e9ca394464a"  # = git hash-object
+    assert content_id(f, "sha256:").startswith("sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03")
+
+    run = tmp_path / "run"
+    pulls = []
+
+    class FakeHub(Hub):
+        def remote_files(self):
+            return {"m/graphs/t/DONE.json", "m/graphs/t/graph.npz"}
+
+        def pull(self, rel):
+            pulls.append(rel)
+            (run / rel / "graph.npz").write_text("data")
+            return True
+
+        def push(self, *a, **k):
+            return True
+
+    hub = FakeHub("x/y", run, "t", enabled=False)
+    stages = Stages(run, hub)
+    (run / "m" / "graphs" / "t").mkdir(parents=True)
+    (run / "m" / "graphs" / "t" / "DONE.json").write_text('{"protocol": 2}')  # JSON only, as a report leaves it
+    assert stages.done("m/graphs/t") and pulls == ["m/graphs/t"] and (run / "m/graphs/t/graph.npz").exists()
+    assert stages.done("m/graphs/t") and pulls == ["m/graphs/t"]  # complete now: nothing more to fetch
+
+    cl = Claims.__new__(Claims)
+    cl.cfg, cl.stages, cl.run_dir = cfg, stages, run
+    cl.pipe = SimpleNamespace(hub=hub)
+    cl._target, cl._pinned, cl._stale = {}, set(), set()
+    c3 = "claims/c3/orig/m/mod_arith"
+    cl.save(c3, {"status": "no_c1_circuit"}, {"status": "no_c1_circuit"})
+    assert cl.done(c3)  # c1 still missing: the record stands
+    cl.save("claims/c1/m/mod_arith", {"status": "ok"}, {"status": "ok"})
+    assert not cl.done(c3)  # c1 exists now: compare again
 
 
 def test_grad_accum_matches_full_batch(lm, cfg):
@@ -639,6 +708,8 @@ def test_grad_accum_matches_full_batch(lm, cfg):
     assert all(p.input_ids.shape[0] == p.n_examples * batch.n_choices for p in parts)
     adapter = attach_lora(lm, 4, 4.0)
     adapter.enabled = True
+    assert not any(p.requires_grad for p in adapter.parameters())  # off outside training (attribution memory)
+    adapter.trainable(True)
     params = adapter.parameters()
     saved = adapter.state_dict()
     with torch.no_grad():
@@ -659,4 +730,5 @@ def test_grad_accum_matches_full_batch(lm, cfg):
         for p in params:
             p.grad = None
         adapter.load_state_dict(saved)
+        adapter.trainable(False)
         adapter.enabled = False
