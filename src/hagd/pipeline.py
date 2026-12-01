@@ -58,9 +58,11 @@ class ModelContext:
         self.lm = LM.load(model_spec(pipe.cfg, key), pipe.device, self.cfg.get("quantization"))
         self.data: dict[str, TaskData] = {}
         self._tc: dict[bool, CrossLayerTranscoder] = {}
-        # False: always use the stored adapter, whatever its recipe.  Experiments that build on a finished model's
-        # graphs must use the adapter those graphs were made with.
+        # False ("frozen"): use the stored adapter and transcoders as they are, whatever the adapter's recipe, and
+        # never train either.  Experiments that build on a finished model's graphs must use exactly the adapter and
+        # transcoders those graphs were made with; a missing one is an error, not a reason to train a new one.
         self.retrain_stale_adapter = retrain_stale_adapter
+        self.frozen = not retrain_stale_adapter
         self._prepare_adapter()
 
     # ---------------------------------------------------------------- adapter
@@ -81,6 +83,8 @@ class ModelContext:
             # old-recipe adapter cannot change results that were already computed with it.
             log.info("%s: adapter was trained with recipe %s (current %s): retraining", self.key,
                      meta.get("recipe", 1), ADAPTER_RECIPE)
+        if self.frozen:
+            raise RuntimeError(f"{self.key}: no stored task adapter at {rel} (frozen: it is never retrained here)")
         log.info("%s: fine-tuning LoRA adapter on %s", self.key, names)
         meta = finetune_adapter(self.lm, [self.tasks[n] for n in names], self.cfg, int(self.cfg.seed))
         meta["recipe"] = ADAPTER_RECIPE
@@ -95,6 +99,8 @@ class ModelContext:
             d = self.stages.run_dir / rel
             if self.stages.done(rel) and (d / "transcoder.safetensors").exists():
                 tc = CrossLayerTranscoder.load(d, self.lm.device)
+            elif self.frozen:
+                raise RuntimeError(f"{self.key}: no stored transcoder at {rel} (frozen: it is never retrained here)")
             else:
                 tc = train_transcoders(self.lm, self.cfg, self.stages, rel, list(self.tasks.values()), cross_layer,
                                        int(self.cfg.seed))
@@ -152,8 +158,13 @@ class Pipeline:
             raise
         except Exception as err:  # noqa: BLE001
             status = "OOM" if is_oom(err) else "error"
-            log.error("stage %s failed (%s): %s\n%s", rel, status, err, traceback.format_exc()[-2000:])
-            save_json(self.stages.dir(rel) / "ERROR.json", {"status": status, "error": str(err)[:2000],
+            # where in HAGD it failed: the tail of a deep traceback (e.g. inside transformers) can miss it
+            where = " > ".join(f"{Path(fr.filename).name}:{fr.lineno} {fr.name}"
+                               for fr in traceback.extract_tb(err.__traceback__)
+                               if "hagd" in Path(fr.filename).parts)
+            log.error("stage %s failed (%s) at %s: %s\n%s", rel, status, where or "?", err,
+                      traceback.format_exc()[-2000:])
+            save_json(self.stages.dir(rel) / "ERROR.json", {"status": status, "error": str(err)[:2000], "where": where,
                                                              "time": time.strftime("%Y-%m-%d %H:%M:%S")})
             self.hub.push(rel)
             free_memory()

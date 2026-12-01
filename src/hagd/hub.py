@@ -7,6 +7,7 @@ A stage is finished when its directory contains ``DONE.json``.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import time
@@ -22,6 +23,21 @@ DONE = "DONE.json"
 PROTOCOL = 2
 UNVERSIONED = ("adapter", "transcoder", "transcoder_nocross")
 CKPT_PATTERNS = ["*.safetensors", "*.pt"]
+
+
+def content_id(path: Path, like: str) -> str | None:
+    """The content id (see ``Hub.tree``) of a local file, of the same kind as ``like``; None if it does not exist."""
+    path = Path(path)
+    if not path.is_file():
+        return None
+    git = like.startswith("git:")
+    h = hashlib.sha1() if git else hashlib.sha256()
+    if git:  # a git blob id hashes a header plus the content
+        h.update(b"blob %d" % path.stat().st_size + bytes(1))  # header "blob <size>" + a zero byte
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return ("git:" if git else "sha256:") + h.hexdigest()
 
 
 class Hub:
@@ -150,6 +166,30 @@ class Hub:
             log.warning("hub: %s at revision %s unavailable (%s)", rel_file, revision[:12], str(e)[:200])
             return None
 
+    def tree(self, rel: str, revision: str = "main") -> dict[str, str]:
+        """``{file: content id}`` of every file under ``<rel>/`` at ``revision`` (paths relative to the run).
+
+        The content id is ``sha256:<hex>`` for LFS files and ``git:<blob sha1>`` otherwise (see ``content_id``).
+        Empty if the directory does not exist there (or the Hub is unavailable).
+        """
+        if not self.enabled:
+            return {}
+        try:
+            items = self._api.list_repo_tree(self.repo_id, repo_type="dataset", path_in_repo=f"{self.prefix}/{rel}",
+                                             revision=revision, recursive=True, token=self.token)
+            cut = len(self.prefix) + 1
+            out = {}
+            for it in items:
+                if getattr(it, "blob_id", None) is None:
+                    continue  # a folder
+                lfs = getattr(it, "lfs", None)
+                out[it.path[cut:]] = f"sha256:{lfs.sha256}" if lfs is not None else f"git:{it.blob_id}"
+            return out
+        except Exception as e:  # noqa: BLE001
+            if "404" not in str(e) and "NotFound" not in type(e).__name__:
+                log.warning("hub: could not list %s at %s (%s)", rel, revision[:12], str(e)[:200])
+            return {}
+
     # ---------------------------------------------------------------- push
     def _upload(self, rel: str, message: str | None, checkpoints: bool) -> bool:
         local = self.run_dir / rel
@@ -262,10 +302,18 @@ class Stages:
         return d
 
     def done(self, rel: str) -> bool:
-        """True if the stage is complete (locally, or restorable from the Hub) under the current protocol."""
+        """True if the stage is complete (locally, or restorable from the Hub) under the current protocol.
+
+        A local DONE.json is not enough: a report pulls every stage's JSON files only, which leaves stage
+        directories holding DONE.json without their data (graph.npz, adapter / transcoder weights).  Every file
+        the Hub holds for a finished stage is fetched if it is missing locally.
+        """
         path = self.run_dir / rel / DONE
-        if not path.exists() and f"{rel}/{DONE}" in self.hub.remote_files():
-            self.hub.pull(rel)
+        remote = self.hub.remote_files()
+        if f"{rel}/{DONE}" in remote:
+            prefix = rel.rstrip("/") + "/"
+            if not path.exists() or any(f.startswith(prefix) and not (self.run_dir / f).exists() for f in remote):
+                self.hub.pull(rel)
         if not path.exists():
             return False
         if rel.rstrip("/").split("/")[-1] in UNVERSIONED:

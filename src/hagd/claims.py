@@ -41,7 +41,7 @@ from .baselines.sparse_probing import l1_logistic, sequence_labels
 from .config import MODEL_REGISTRY, Cfg, deep_merge, for_model
 from .data.tasks import task_batches
 from .extract import TaskData, extract_circuit, make_evaluator
-from .hub import DONE
+from .hub import content_id
 from .fourier import fourier_analysis
 from .gnn import CircuitGNN, heuristic_scores, leaf_auc, make_sample, train_gnn
 from .hierarchy import build_hierarchy
@@ -58,6 +58,8 @@ TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "
 # Results that depend on a model's stored task adapter: experiment -> position of the model key in the stage path.
 # (c9 / c11 / c12 train their own adapter from a fresh LoRA; c4/gnn, c7 and c10 use no model's adapter directly.)
 STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2}
+# Model-level prerequisites the claims run takes from the main replication unchanged (never retrained).
+PINNED_STAGES = ("adapter", "transcoder", "transcoder_nocross")
 
 
 def stamp_model(rel: str, ablation_model: str | None = None) -> str | None:
@@ -183,32 +185,54 @@ class Claims:
         return file_stamp(self.run_dir / key / "adapter" / "adapter.json")
 
     def ensure_adapter(self, key: str) -> None:
-        """Make the local (and Hub) adapter of ``key`` the one at ``claims.adapter_revision``."""
+        """Make ``key``'s task adapter and transcoders exactly the files at ``claims.adapter_revision``.
+
+        Compared by content (the Hub's content ids), not by name: a missing, partial or replaced local file is
+        fetched from the revision, and a Hub copy replaced since then is put back.  (The first claims sessions
+        retrained adapters whose weights file was missing locally and replaced them on the Hub.)
+        """
         rev = self.c().get("adapter_revision")
         if not rev or key in self._pinned:
             return
-        want = self.adapter_stamp(key)
-        have = self.local_stamp(key)
-        if want is None or want == have:
-            if want is None:
-                log.warning("%s: no adapter at Hub revision %s; using the stored one", key, str(rev)[:12])
-            self._pinned.add(key)
-            return
-        rel = f"{key}/adapter"
-        got = {name: self.pipe.hub.fetch_revision(f"{rel}/{name}", str(rev)) for name in ("adapter.safetensors", "adapter.json", DONE)}
-        if any(p is None for p in got.values()):
-            raise RuntimeError(f"{key}: could not fetch the adapter at Hub revision {rev}")
-        d = self.stages.dir(rel)
-        for name, p in got.items():
-            shutil.copyfile(p, d / name)
-        log.info("%s: restored the task adapter the main run was built with (Hub revision %s; replaced %s)", key,
-                 str(rev)[:12], have or "nothing")
-        self.pipe.hub.push(rel, f"{self.pipe.hub.prefix}: {rel} restored to the main run's adapter", checkpoints=True)
+        hub = self.pipe.hub
+        for stage in PINNED_STAGES:
+            rel = f"{key}/{stage}"
+            want = hub.tree(rel, str(rev))
+            if not want:
+                if stage == "adapter":
+                    log.warning("%s: no adapter at Hub revision %s; using the stored one", key, str(rev)[:12])
+                continue
+            fetched = []
+            for f, cid in sorted(want.items()):
+                dst = self.run_dir / f
+                if content_id(dst, cid) == cid:
+                    continue
+                got = hub.fetch_revision(f, str(rev))
+                if got is None:
+                    raise RuntimeError(f"{key}: could not fetch {f} at Hub revision {rev}")
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(got), dst)
+                if content_id(dst, cid) != cid:
+                    raise RuntimeError(f"{key}: {f} fetched at Hub revision {rev} does not match its content id")
+                fetched.append(f)
+            now = hub.tree(rel, "main")
+            replaced = [f for f, cid in sorted(want.items()) if now.get(f) != cid]
+            for f in replaced:
+                hub.push(f, f"{hub.prefix}: {f} restored to the main run's version")
+            if fetched or replaced:
+                log.info("%s: %s pinned to the main run's version (Hub revision %s): %d file(s) fetched, %d put back on "
+                         "the Hub", key, stage, str(rev)[:12], len(fetched), len(replaced))
         self._pinned.add(key)
 
     def done(self, rel: str) -> bool:
         if not self.stages.done(rel):
             return False
+        parts = rel.split("/")
+        if len(parts) == 5 and parts[1] == "c3" and self.stages.result(rel).get("status") == "no_c1_circuit":
+            # an older run recorded "no circuit" when the c1 stage had merely failed: redo it once c1 exists
+            c1 = self.load(f"claims/c1/{parts[3]}/{parts[4]}")
+            if c1 and c1.get("status") == "ok":
+                return False
         key = stamp_model(rel, self.c().ablation_model)
         want = self.adapter_stamp(key) if key else None
         if want is None:
@@ -367,11 +391,15 @@ class Claims:
     # ================================================================ c3: equal-budget comparison
     def c3(self, ctx: ModelContext, task: str, gnn: CircuitGNN | None, tag: str) -> None:
         rel = f"claims/c3/{tag}/{ctx.key}/{task}"
-        if self.done(rel) or task not in ctx.tasks:
+        if task not in ctx.tasks:
+            return
+        if self.done(rel):
             return
         c1 = self.load(f"claims/c1/{ctx.key}/{task}")
-        if not c1 or c1.get("status") != "ok":
-            self.save(rel, {"status": "no_c1_circuit"}, {"status": "no_c1_circuit"})
+        if c1 is None:
+            return  # c1 not finished (e.g. it failed this session): nothing to compare yet, retried next session
+        if c1.get("status") != "ok":
+            self.save(rel, {"status": "no_c1_circuit", "c1_status": c1.get("status")}, {"status": "no_c1_circuit"})
             return
 
         def body():
@@ -823,17 +851,29 @@ class Claims:
             finally:
                 ctx.close()
 
+    def missing_c1(self) -> list[str]:
+        """c1 stages not finished (failed or never run): c4 / c7 / pass B are built on all of them."""
+        if "c1" not in self.experiments:
+            return []
+        return [f"claims/c1/{k}/{t}" for k in self.cfg.models for t in self.tasks(k) if not self.done(f"claims/c1/{k}/{t}")]
+
     def run(self) -> None:
         exps = set(self.experiments)
         t0 = time.time()
         if "c10" in exps:
             self.c10()
         self.pass_a()
-        if "c4" in exps:
+        missing = self.missing_c1()
+        if missing:
+            # a GNN trained, or a transfer table built, without some models' circuits would be marked finished
+            # and never redone: wait until every c1 circuit exists (failed ones are retried next session)
+            log.warning("claims: %d c1 circuit(s) not finished (%s%s) - c4, pass B and c7 wait for them", len(missing),
+                        ", ".join(missing[:4]), " ..." if len(missing) > 4 else "")
+        if "c4" in exps and not missing:
             self.c4_gnns()
-        if "c3" in exps or "c4" in exps:
+        if ("c3" in exps or "c4" in exps) and not missing:
             self.pass_b()
-        if "c7" in exps:
+        if "c7" in exps and not missing:
             self.c7()
         if "c8" in exps:
             self.c8()

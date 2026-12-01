@@ -76,6 +76,13 @@ class LoRAAdapter:
     def parameters(self) -> list[nn.Parameter]:
         return [p for m in self.modules.values() for p in (m.A, m.B)]
 
+    def trainable(self, on: bool) -> None:
+        """Whether the LoRA weights take gradients.  Only while training: otherwise every backward pass through
+        the model (attribution graphs) also keeps each LoRA layer's input for a weight gradient nobody uses -
+        ~39 GB on GPT-2 Large with HellaSwag's 256 sequences per batch, which ran out of 96 GB."""
+        for p in self.parameters():
+            p.requires_grad_(on)
+
     def state_dict(self) -> dict[str, torch.Tensor]:
         out = {}
         for name, m in self.modules.items():
@@ -124,6 +131,7 @@ def attach_lora(lm, rank: int, alpha: float) -> LoRAAdapter:
         wrapped.base.requires_grad_(False)
         setattr(parent, leaf, wrapped)
         adapter.modules[f"block{bi}.{name}"] = wrapped
+    adapter.trainable(False)  # finetune_adapter switches gradients on while it trains
     lm.adapter = adapter
     log.info("LoRA: wrapped %d linear maps (rank %d, %.2fM trainable parameters)",
              len(targets), rank, sum(p.numel() for p in adapter.parameters()) / 1e6)
@@ -192,10 +200,12 @@ def finetune_adapter(lm, tasks: list[Task], cfg, seed: int = 0) -> dict:
     if checkpointing:
         lm.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         lm.model.train()
+    adapter.trainable(True)
     try:
         step, best = _train_loop(lm, a, train, val, names, order, rng, opt, sched, params, adapter, best, history,
                                  steps, t0)
     finally:
+        adapter.trainable(False)
         if checkpointing:
             lm.model.gradient_checkpointing_disable()
             lm.model.eval()
