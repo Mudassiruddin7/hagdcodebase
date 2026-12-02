@@ -732,3 +732,24 @@ def test_grad_accum_matches_full_batch(lm, cfg):
         adapter.load_state_dict(saved)
         adapter.trainable(False)
         adapter.enabled = False
+
+
+def test_node_attribution_splits_a_batch_that_runs_out_of_memory(lm, tc, cfg, monkeypatch):
+    """A batch too large for memory is attributed in halves, with the same result."""
+    _, batches = _batches(lm, cfg, "ioi", n=16)  # multiple choice: an example's choices must stay together
+    fm = FeatureModel(lm, tc)
+    whole = attribute_nodes(fm, batches)
+    real_run, sizes = lm.run, []
+
+    def run(input_ids, *a, **k):
+        sizes.append(input_ids.shape[0])
+        if input_ids.shape[0] > 8:  # "memory" holds 8 sequences = 4 two-choice examples
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.00 GiB")
+        return real_run(input_ids, *a, **k)
+
+    monkeypatch.setattr(lm, "run", run)
+    split = attribute_nodes(fm, batches)
+    assert max(sizes) == 16 and any(s <= 8 for s in sizes)  # tried whole batches, then halves
+    assert split.n_examples == whole.n_examples == 16
+    for a, b in zip(whole.attr_abs + whole.ie, split.attr_abs + split.ie):
+        assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)

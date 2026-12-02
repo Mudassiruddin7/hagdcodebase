@@ -27,7 +27,7 @@ import torch
 from .data.tasks import TaskBatch, score_batch
 from .models import StopForward
 from .replacement import FeatureModel, FeatureStats
-from .utils import load_json, log, save_json
+from .utils import free_memory, is_oom, load_json, log, save_json
 
 
 @dataclass
@@ -111,8 +111,11 @@ def attribute_nodes(fm: FeatureModel, batches: list[TaskBatch]) -> NodeAttributi
     e_sum = zeros(tc.d)
     n_tok, n_ex = 0, 0
     t0 = time.time()
-    for b in batches:
-        b = b.to(dev)
+    # Every quantity below is a sum over examples, so a batch that does not fit in memory is processed in halves
+    # with the same result (GPT-2 Large on HellaSwag: 256 long sequences per batch ran out of 96 GB here).
+    queue = list(batches)
+    while queue:
+        b = queue.pop(0).to(dev)
         store: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
         def make(li: int):
@@ -123,10 +126,20 @@ def attribute_nodes(fm: FeatureModel, batches: list[TaskBatch]) -> NodeAttributi
 
             return fn
 
-        with torch.enable_grad(), lm.adapter_on(fm.adapter_on):
-            logits = lm.run(b.input_ids, b.attention_mask, {layer: make(li) for li, layer in enumerate(fm.layers)})
-            y = -score_batch(logits, b)["loss"].sum()
-            grads = torch.autograd.grad(y, [store[li][0] for li in range(n_l)])
+        try:
+            with torch.enable_grad(), lm.adapter_on(fm.adapter_on):
+                logits = lm.run(b.input_ids, b.attention_mask, {layer: make(li) for li, layer in enumerate(fm.layers)})
+                y = -score_batch(logits, b)["loss"].sum()
+                grads = torch.autograd.grad(y, [store[li][0] for li in range(n_l)])
+        except RuntimeError as err:
+            if not is_oom(err) or b.n_examples < 2:
+                raise
+            logits = y = grads = None
+            store.clear()
+            free_memory()
+            log.info("node attribution: out of memory at %d examples per batch - splitting it in two", b.n_examples)
+            queue[:0] = b.split(2)
+            continue
         tm = fm.sites(b)
         tmf = tm.unsqueeze(-1).float()
         with torch.no_grad():
