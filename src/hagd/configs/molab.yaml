@@ -57,7 +57,7 @@ model_overrides:
     data: {batch_size: 16}
     attribution: {jac_chunk: 8}
   llama-13b:
-    claims: {n_val: 160, n_test: 320}
+    claims: {n_val: 160, n_test: 320, random_draws: 12}
     masks: {bootstrap: 2, batch_size: 8, train_examples: 320}
     transcoder: {num_tokens: 4000000, layer_stride: 8, tokens_per_step: 1536, batch_seqs: 32}
     data: {batch_size: 8}
@@ -68,7 +68,7 @@ model_overrides:
   # would take ~60 h.  Memory on 96 GB: weights ~36 GB + transcoders (4 layers x 32,768 features,
   # fp32) ~9 GB + optimizer state ~18 GB + gradients ~9 GB + LoRA ~2 GB.
   llama-70b:
-    claims: {n_val: 96, n_test: 192, prune_minutes: 45, prune_minutes_by_task: {mod_arith: 75}}
+    claims: {n_val: 96, n_test: 192, prune_minutes: 45, prune_minutes_by_task: {mod_arith: 75}, random_draws: 8}
     # v2 gates: one run, short stages, backward passes recomputed block by block (as for its adapter)
     masks: {bootstrap: 1, batch_size: 4, train_examples: 192, steps_per_stage: 60, max_minutes: 150,
             gradient_checkpointing: true}

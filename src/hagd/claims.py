@@ -39,7 +39,7 @@ from .baselines.acdc import _EdgeState, _ReplicaModel, run_acdc
 from .baselines.exhaustive import run_exhaustive
 from .baselines.sparse_probing import l1_logistic, sequence_labels
 from .config import MODEL_REGISTRY, Cfg, deep_merge, for_model
-from .data.tasks import task_batches
+from .data.tasks import get_task, task_batches
 from .extract import TaskData, extract_circuit, make_evaluator
 from .hub import content_id
 from .fourier import fourier_analysis
@@ -55,11 +55,11 @@ from .transfer import transfer_coefficient
 from .utils import free_memory, is_oom, load_json, log, peak_memory_gb, reset_peak_memory, save_json
 
 AT_CHANCE = 0.1  # same rule as the pipeline: accuracy below chance + 10% of the remaining range
-EXPERIMENTS = ("c10", "c1", "c3", "c5", "c6", "c9", "c11", "c12", "c13", "c4", "c7", "c8")
+EXPERIMENTS = ("c10", "c1", "c3", "c14", "c15", "c5", "c6", "c9", "c11", "c12", "c13", "c4", "c7", "c8")
 TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "parity"]
 # Results that depend on a model's stored task adapter: experiment -> position of the model key in the stage path.
 # (c9 / c11 / c12 train their own adapter from a fresh LoRA; c4/gnn, c7 and c10 use no model's adapter directly.)
-STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2, "c13": 2}
+STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2, "c13": 2, "c14": 2, "c15": 2}
 # Model-level prerequisites the claims run takes from the main replication unchanged (never retrained).
 PINNED_STAGES = ("adapter", "transcoder", "transcoder_nocross")
 
@@ -462,6 +462,144 @@ class Claims:
                                  "phi_ap_at_prefix": res["phi_ap_at_prefix"]})
 
         self.guard(rel, body)
+
+    # ================================================================ c14: random-circuit controls, size-matched baselines, leakage
+    def c14(self, ctx: ModelContext, task: str) -> None:
+        """Controls for one c1 circuit, all on the test split.
+
+        * random circuits of the same size (uniform over the graph, and with the circuit's per-layer counts):
+          how far above chance level of "any k features" the circuit is;
+        * attribution patching and gradient x activation at exactly the circuit's size;
+        * leakage: the circuit, the empty circuit and the main run's circuit with interventions at the answer
+          positions (the protocol) or at every position, and with the unreconstructed residual kept (clean) or
+          mean-ablated (strict).  Earlier positions are context the protocol leaves intact; if a score only holds
+          while they are intact, information reaches the answer around the circuit (through attention, and through
+          the blocks between instrumented layers).
+        """
+        rel = f"{self.root}/c14/{ctx.key}/{task}"
+        if self.done(rel) or task not in ctx.tasks:
+            return
+        c1 = self.load(f"{self.root}/c1/{ctx.key}/{task}")
+        if c1 is None:
+            return  # c1 not finished yet
+        if c1.get("status") != "ok":
+            self.save(rel, {"status": "no_c1_circuit", "c1_status": c1.get("status")}, {"status": "no_c1_circuit"})
+            return
+
+        def body():
+            c = self.c(ctx.key)
+            graph, stats = self.pipe.graph(ctx, task)
+            data = self.data(ctx, task)
+            fm = ctx.fm(task)
+            data.ensure_refs(fm)
+            full, chance = float(data.full_test["acc"]), float(data.task.chance)
+            vcfg = ctx.cfg.validation
+            fms = {"answer": FeatureModel(ctx.lm, fm.tc, adapter_on=fm.adapter_on, positions="answer"),
+                   "all": FeatureModel(ctx.lm, fm.tc, adapter_on=fm.adapter_on, positions="all")}
+
+            def score(vertices, positions="answer", error="clean") -> dict:
+                v = np.asarray(vertices, dtype=np.int64)
+                iv = fms[positions].intervention(stats, nodes_to_dict(graph.node_layer, graph.node_feat, v), mode="restrict",
+                                                 error=error, ablation=vcfg.ablation)
+                acc = float(fms[positions].evaluate(data.test, iv)["acc"])
+                return {"acc": acc, "phi": acc / full if full > 0 else 0.0,
+                        "phi_cc": (acc - chance) / (full - chance) if full - chance > 1e-9 else 0.0}
+
+            nodes = np.array([int(n["vertex"]) for n in c1["nodes"]], dtype=np.int64)
+            k = len(nodes)
+            orig = self.orig(ctx.key, task)
+            orig_nodes = np.array([int(n["vertex"]) for n in orig["nodes"]], dtype=np.int64) if orig and orig.get("nodes") else None
+            leakage = {}
+            for pos in ("answer", "all"):
+                for err in ("clean", "mean"):
+                    row = {"circuit": score(nodes, pos, err), "empty": score(np.zeros(0, dtype=np.int64), pos, err)}
+                    if orig_nodes is not None:
+                        row["main_run_circuit"] = score(orig_nodes, pos, err)
+                        row["main_run_nodes"] = int(len(orig_nodes))
+                    leakage[f"{pos}/{'strict' if err == 'mean' else 'clean'}"] = row
+            hagd = leakage["answer/clean"]["circuit"]["phi"]
+            rng = np.random.default_rng(self.seed)
+            draws = int(c.random_draws)
+            counts = np.bincount(graph.node_layer[nodes], minlength=len(graph.layers))
+            by_layer = [np.nonzero(graph.node_layer == li)[0] for li in range(len(graph.layers))]
+            uniform = [score(rng.choice(graph.n, k, replace=False))["phi"] for _ in range(draws)]
+            layered = [score(np.concatenate([rng.choice(by_layer[li], counts[li], replace=False)
+                                             for li in range(len(counts)) if counts[li]]))["phi"] for _ in range(draws)]
+
+            def summary(xs: list[float]) -> dict:
+                a = np.asarray(xs)
+                return {"mean": float(a.mean()), "lo": float(np.percentile(a, 2.5)), "hi": float(np.percentile(a, 97.5)),
+                        "max": float(a.max()), "draws": a.tolist(), "hagd_above_all": bool(hagd > a.max()),
+                        "hagd_percentile": float((a < hagd).mean())}
+
+            ie = np.abs(graph.node_ie)
+            res = {"status": "ok", "model": ctx.key, "task": task, "nodes": k, "chance": chance, "full_acc": full,
+                   "hagd_phi": hagd, "random_uniform": summary(uniform), "random_layer_matched": summary(layered),
+                   "size_matched": {"attribution_patching": score(np.argsort(-ie, kind="stable")[:k])["phi"],
+                                    "grad_x_activation": score(np.argsort(-graph.node_attr_abs, kind="stable")[:k])["phi"]},
+                   "leakage": leakage, "layers_instrumented": len(graph.layers)}
+            lk = leakage
+            log.info("c14 %s/%s: HAGD %.3f | random %.3f [%.3f, %.3f], layer-matched %.3f | AP %.3f, gxa %.3f | strict: answer "
+                     "%.3f, all positions %.3f (empty %.3f / %.3f)", ctx.key, task, hagd, res["random_uniform"]["mean"],
+                     res["random_uniform"]["lo"], res["random_uniform"]["hi"], res["random_layer_matched"]["mean"],
+                     res["size_matched"]["attribution_patching"], res["size_matched"]["grad_x_activation"],
+                     lk["answer/strict"]["circuit"]["phi"], lk["all/strict"]["circuit"]["phi"],
+                     lk["answer/strict"]["empty"]["phi"], lk["all/strict"]["empty"]["phi"])
+            self.save(rel, res, {"status": "ok", "hagd_phi": hagd, "random_mean": res["random_uniform"]["mean"],
+                                 "strict_answer": lk["answer/strict"]["circuit"]["phi"],
+                                 "strict_all": lk["all/strict"]["circuit"]["phi"]})
+
+        self.guard(rel, body)
+
+    # ================================================================ c15: canonical ACDC (edge-level, heads / MLPs)
+    def c15(self, ctx: ModelContext, task: str) -> None:
+        """ACDC as published (Conmy et al. 2023) on GPT-2: one stage per threshold tau."""
+        from .baselines.acdc_canonical import IOI_HEADS, EdgeGPT2, _Batches, acdc, ioi_abc_pairs, pair_batches, resample_pairs
+
+        c = self.c(ctx.key)
+        rels = {float(tau): f"{self.root}/c15/{ctx.key}/{task}/tau{tau}" for tau in c.acdc_canonical_taus}
+        if all(self.done(r) for r in rels.values()):
+            return
+        t = ctx.tasks[task] if task in ctx.tasks else get_task(task, ctx.cfg.data)
+        on = bool(t.uses_adapter and ctx.lm.adapter is not None)
+        bs, ml = int(c.acdc_canonical_batch), int(ctx.cfg.data.max_len)
+        pairs_of = ioi_abc_pairs if task == "ioi" else resample_pairs
+        with ctx.lm.adapter_on(on):
+            net = EdgeGPT2(ctx.lm)
+            search_pairs = pairs_of(ctx.lm, t.make("discover", int(c.acdc_canonical_n), self.seed), self.seed)
+            test_pairs = pairs_of(ctx.lm, t.make("test", int(c.acdc_canonical_n_test), self.seed), self.seed + 1)
+            search = _Batches(net, pair_batches(ctx.lm, search_pairs, t.kind, bs, ml))
+            test = _Batches(net, pair_batches(ctx.lm, test_pairs, t.kind, bs, ml))
+            full = test.full_accuracy()
+            empty = test.accuracy(net, [torch.zeros_like(m) for m in net.full_mask()])
+            for tau, rel in rels.items():
+                if self.done(rel):
+                    continue
+
+                def body(tau=tau, rel=rel):
+                    mask, info = acdc(net, search, tau, float(c.acdc_canonical_minutes))
+                    acc = test.accuracy(net, mask)
+                    chance = float(t.chance)
+                    info.update({"status": "ok", "model": ctx.key, "task": task, "adapter_on": on, "full_acc": full,
+                                 "empty_acc": empty, "test_acc": acc, "phi": acc / full if full > 0 else 0.0,
+                                 "phi_cc": (acc - chance) / (full - chance) if full - chance > 1e-9 else 0.0,
+                                 "test_kl": test.kl(net, mask), "pairs_search": len(search_pairs), "pairs_test": len(test_pairs),
+                                 "corruption": "ABC names" if task == "ioi" else "resampled example of the same length",
+                                 "kept_edges": {f"{net.sender_names()[s]}->{'/'.join(str(x) for x in net.receivers[r] if x is not None)}": 1
+                                                for r, m in enumerate(mask) for s in torch.nonzero(m).flatten().tolist()}})
+                    if task == "ioi":
+                        heads = {n for n in info["nodes"] if n.startswith("a")}
+                        info["ioi_heads_found"] = sorted(heads & IOI_HEADS)
+                        info["ioi_recall"] = len(heads & IOI_HEADS) / len(IOI_HEADS)
+                        info["ioi_precision"] = len(heads & IOI_HEADS) / max(len(heads), 1)
+                    log.info("c15 canonical ACDC %s/%s tau %g: %d / %d edges, %d nodes, test phi %.3f (full %.3f, empty %.3f)%s",
+                             ctx.key, task, tau, info["edges"], info["edges_total"], info["n_nodes"], info["phi"], full, empty,
+                             f", IOI heads {len(info['ioi_heads_found'])}/26" if task == "ioi" else "")
+                    self.save(rel, info, {"status": "ok", "phi": info["phi"], "edges": info["edges"], "tau": tau})
+
+                self.guard(rel, body)
+            del net
+            free_memory()
 
     # ================================================================ c5: ACDC
     def c5_probe(self, ctx: ModelContext) -> None:
@@ -868,6 +1006,10 @@ class Claims:
             rels += [f"{self.root}/c1/{key}/{t}" for t in tasks]
         if "c3" in exps:
             rels += [f"{self.root}/c3/orig/{key}/{t}" for t in c.c3_tasks if t in tasks]
+        if "c14" in exps:
+            rels += [f"{self.root}/c14/{key}/{t}" for t in tasks]
+        if "c15" in exps and key in (c.get("acdc_canonical_models") or []):
+            rels += [f"{self.root}/c15/{key}/{t}/tau{tau}" for t in c.acdc_canonical_tasks for tau in c.acdc_canonical_taus]
         mod_ok = record_above_chance(self.orig(key, "mod_arith"))
         if "c5" in exps and mod_ok:
             rels.append(f"{self.root}/c5/{key}/probe")
@@ -906,6 +1048,12 @@ class Claims:
                 if "c3" in exps:
                     for task in c.c3_tasks:
                         self.c3(ctx, task, self.gnn(key), "orig")
+                if "c14" in exps:
+                    for task in self.tasks(key):
+                        self.c14(ctx, task)
+                if "c15" in exps and key in (c.get("acdc_canonical_models") or []):
+                    for task in c.acdc_canonical_tasks:
+                        self.c15(ctx, task)
                 if "c5" in exps:
                     self.c5_probe(ctx)
                     if key in c.acdc_sweep_models:

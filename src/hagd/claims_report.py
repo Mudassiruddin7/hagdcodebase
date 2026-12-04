@@ -19,6 +19,9 @@ from .hub import PROTOCOL
 from .utils import load_json, save_json
 
 OK, PART, NO, PEND, NA = "✅", "⚠️", "❌", "⏳ pending", "— not testable"
+# the wording of a replication claims table
+STATUS = {OK: "Supported", PART: "Partially supported / inconclusive", NO: "Not supported", PEND: "Pending",
+          NA: "Not testable"}
 TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "parity"]
 LANG = ["winogrande", "hellaswag", "factual_qa"]
 
@@ -171,7 +174,14 @@ def collect(run_dir: Path, cfg) -> dict:
             name = "hierarchical" if v == "full" else f"ablation_{v}"
             D["orig_ablations"][(task, v)] = _load(run_dir, f"{am}/circuits/{task}/{name}", "circuit.json")
     # C13 (method extension): sparse-to-sparse transcoders and the circuits built with them
-    D["c13_tc"], D["c13"] = {}, {}
+    D["c13_tc"], D["c13"], D["c14"], D["c15"] = {}, {}, {}, {}
+    for key in _models(cfg):
+        for task in _tasks(cfg, key):
+            D["c14"][(key, task)] = _load(run_dir, f"claims/c14/{key}/{task}")
+    for key in (cfg.claims.get("acdc_canonical_models") or []):
+        for task in (cfg.claims.get("acdc_canonical_tasks") or []):
+            rs = [_load(run_dir, f"claims/c15/{key}/{task}/tau{tau}") for tau in (cfg.claims.get("acdc_canonical_taus") or [])]
+            D["c15"][(key, task)] = [r for r in rs if r and r.get("status") == "ok"]
     for key in (cfg.claims.get("s2s_models") or []):
         D["c13_tc"][key] = _load(run_dir, f"claims/c13/{key}/transcoder", "eval.json")
         for task in (cfg.claims.get("s2s_tasks") or []):
@@ -183,7 +193,8 @@ def collect(run_dir: Path, cfg) -> dict:
 def verdicts(D: dict, cfg) -> list[dict]:
     rows = []
     add = lambda n, claim, paper, orig, ours, verdict, rule: rows.append(  # noqa: E731
-        {"#": n, "Claim": claim, "Paper": paper, "Main run": orig, "Claims run": ours, "Verdict": verdict, "Rule": rule})
+        {"#": n, "Claim": claim, "Paper": paper, "Main run": orig, "Claims run": ours, "Verdict": verdict,
+         "Status": STATUS.get(verdict, verdict), "Rule": rule})
     models = _models(cfg)
     params = {k: MODEL_REGISTRY[k].params for k in models}
 
@@ -411,14 +422,20 @@ def verdicts(D: dict, cfg) -> list[dict]:
     else:
         add(12, "Every component helps (Table V)", "0.02–0.09", "within noise", "—", PEND, "c4")
 
-    # 13 -- ACDC matches HAGD on small models
+    # 13 -- ACDC matches HAGD on small models.  Per model the better of ACDC over transcoder features (c5) and
+    # canonical edge-level ACDC over heads / MLPs (c15, the published setting; GPT-2 Small only).
     best = {k: max((_phi(r) or 0) for r in D["c5_sweep"][k].values()) for k in D["c5_sweep"]}
-    if best:
-        v = OK if all(x >= 0.91 for x in best.values()) else (PART if all(x >= 0.82 for x in best.values()) else NO)
-        add(13, "ACDC on GPT-2 Small/Medium", "0.95 / 0.91", "≤ 0.03 (12 features/layer)",
-            "; ".join(f"{k}: best φ {x:.2f}" for k, x in best.items()), v, "✅ if the best ACDC pool reaches φ ≥ 0.91 on each model")
+    canon = {k: max(r["phi"] for r in rs) for (k, t), rs in D.get("c15", {}).items() if t == "mod_arith" and rs}
+    combined = {k: max(best.get(k, 0.0), canon.get(k, 0.0)) for k in set(best) | set(canon)}
+    if combined:
+        v = OK if all(x >= 0.91 for x in combined.values()) else (PART if any(x >= 0.91 for x in combined.values()) else NO)
+        ours = "; ".join(f"{k}: feature-pool best φ {best[k]:.2f}" for k in best)
+        if canon:
+            ours += "; canonical edge-level ACDC: " + "; ".join(f"{k} best φ {x:.2f}" for k, x in canon.items())
+        add(13, "ACDC on GPT-2 Small/Medium", "0.95 / 0.91", "≤ 0.03 (12 features/layer)", ours, v,
+            "✅ if each model reaches φ ≥ 0.91 with feature-pool or canonical ACDC; ⚠️ if some do")
     else:
-        add(13, "ACDC on GPT-2 Small/Medium", "0.95 / 0.91", "≤ 0.03", "—", PEND, "c5")
+        add(13, "ACDC on GPT-2 Small/Medium", "0.95 / 0.91", "≤ 0.03", "—", PEND, "c5 / c15")
 
     # 14 -- ACDC out of memory beyond 1.4B
     big = {k: r for k, r in D["c5_probe"].items() if r and params[k] >= 1.4e9}
@@ -538,6 +555,29 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
                                                                                         ("hagd", "attribution_patching", "sparse_probing", "random"))})
     v2 = root != "claims"
     fallback = ", ".join(cfg.claims.get("fallback") or ()) or "none"
+    c14_rows = []
+    for (k, t), r in D.get("c14", {}).items():
+        if not r or r.get("status") != "ok":
+            continue
+        lk, ru, rl = r["leakage"], r["random_uniform"], r["random_layer_matched"]
+        main = lk["answer/strict"].get("main_run_circuit")
+        c14_rows.append({
+            "Model": k, "Task": t, "Nodes": r["nodes"], "HAGD φ": _f(r["hagd_phi"]),
+            "Random φ (mean [95%])": f"{_f(ru['mean'])} [{_f(ru['lo'])}, {_f(ru['hi'])}]",
+            "Layer-matched random": f"{_f(rl['mean'])} [{_f(rl['lo'])}, {_f(rl['hi'])}]",
+            "AP / g×a at same size": f"{_f(r['size_matched']['attribution_patching'])} / {_f(r['size_matched']['grad_x_activation'])}",
+            "Strict φ: answer → all positions": f"{_f(lk['answer/strict']['circuit']['phi'])} → {_f(lk['all/strict']['circuit']['phi'])}",
+            "Clean φ, all positions (empty)": f"{_f(lk['all/clean']['circuit']['phi'])} ({_f(lk['all/clean']['empty']['phi'])})",
+            "Main-run circuit strict: answer → all": (f"{_f(main['phi'])} → {_f(lk['all/strict']['main_run_circuit']['phi'])}"
+                                                      if main else "—")})
+    c15_rows = []
+    for (k, t), rs in D.get("c15", {}).items():
+        for r in rs:
+            c15_rows.append({"Model": k, "Task": t, "τ": r["tau"], "Edges kept / total": f"{r['edges']} / {r['edges_total']}",
+                             "Nodes": r["n_nodes"], "Test φ": _f(r["phi"]), "Test KL": f"{r['test_kl']:.3f}",
+                             "Full / empty acc.": f"{_f(r['full_acc'])} / {_f(r['empty_acc'])}",
+                             "IOI heads found (of 26)": (f"{len(r['ioi_heads_found'])} ({', '.join(r['ioi_heads_found'])})"
+                                                         if "ioi_heads_found" in r else "—")})
     c13_rows = []
     for key, ev in D.get("c13_tc", {}).items():
         if not ev:
@@ -559,7 +599,7 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
           "Each row is one claim of arXiv:2601.12879. *Main run* is the replication; *Claims run* is the targeted "
           "experiments of `hagd.claims` (paper definitions kept, compute-driven limits lifted). Verdicts come from the rule "
           "shown, applied mechanically to the held-out results.\n",
-          _md(rows, ["#", "Claim", "Paper", "Main run", "Claims run", "Verdict", "Rule"]),
+          _md(rows, ["#", "Claim", "Paper", "Main run", "Claims run", "Verdict", "Status", "Rule"]),
           "\n## C1 — circuits under the paper's criterion\n", _md(c1_rows, list(c1_rows[0]) if c1_rows else ["—"]) if c1_rows else "_pending_\n",
           "\n## C3 — equal-budget comparison\n", _md(c3_rows, list(c3_rows[0])) if c3_rows else "_pending_\n",
           "\n## C13 — sparse-to-sparse transcoders (method extension; Kaneko, Niwa & Baldwin 2026)\n",
@@ -567,6 +607,19 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
           "model to the next instrumented layer and encoding recovers that layer's code (S2S Phase 2), keeping the "
           "reconstruction term; graphs and circuits are then rebuilt with it. Top-5 ratio (higher) and effective rank "
           "(lower) are S2S Eq. 12 / 14; code R² is the held-out share of the next layer's code recovered.\n",
-          _md(c13_rows, list(dict.fromkeys(k for r in c13_rows for k in r))) if c13_rows else "_pending_\n"]
+          _md(c13_rows, list(dict.fromkeys(k for r in c13_rows for k in r))) if c13_rows else "_pending_\n",
+          "\n## C14 — controls: random circuits, size-matched baselines, leakage\n",
+          "Test split. Random: 20 circuits of the same size drawn uniformly from the graph, and with the circuit's "
+          "per-layer counts. AP / g×a: attribution patching and gradient × activation top-k at the circuit's size. "
+          "Leakage: the protocol intervenes at the answer positions only; with interventions at *all* positions earlier "
+          "tokens can no longer carry information to the answer around the circuit. Strict = the transcoders' "
+          "unreconstructed residual is also mean-ablated.\n",
+          _md(c14_rows, list(c14_rows[0])) if c14_rows else "_pending_\n",
+          "\n## C15 — canonical ACDC (Conmy et al. 2023): edge-level, attention heads and MLPs, GPT-2 Small\n",
+          "Edges carry a sender's output into a receiver's input (query / key / value of each head, each MLP, the "
+          "logits); removed edges carry the sender's output on a corrupted input (IOI: ABC prompts; modular arithmetic: "
+          "another (a, b) of the same length). Searched on the discovery split, φ on the test split; IOI heads are the "
+          "26 heads of Wang et al. (2022).\n",
+          _md(c15_rows, list(c15_rows[0])) if c15_rows else "_pending_\n"]
     (out / "README.md").write_text("\n".join(md), encoding="utf-8")
     return out
