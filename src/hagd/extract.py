@@ -19,6 +19,7 @@ from .attribution import AttributionGraph, attribute_edges, sparsify
 from .data.tasks import Task, TaskBatch
 from .gnn import CircuitGNN, heuristic_scores, make_sample
 from .hierarchy import build_hierarchy
+from .masks import mask_prune
 from .metrics import concept_purity, description_length, modularity, sparsity_metrics
 from .replacement import FeatureModel, FeatureStats, nodes_to_dict
 from .search import FlatRanking, Traversal, select_by_score, select_size
@@ -36,6 +37,7 @@ class TaskData:
     test: list[TaskBatch]
     full_val: dict = field(default_factory=dict)  # full-model reference runs (filled lazily)
     full_test: dict = field(default_factory=dict)
+    train: list[TaskBatch] | None = None  # v2 gate training (default: the discover split)
 
     def ensure_refs(self, fm: FeatureModel) -> None:
         if not self.full_val:
@@ -157,7 +159,15 @@ def extract_circuit(fm: FeatureModel, graph: AttributionGraph, stats: FeatureSta
                                             int(scfg.max_nodes), float(scfg.growth), graph.n)
         t_search = time.time() - t1
         t2 = time.time()
-        if reached or vcfg.get("prune_unreached", True):
+        prefix_len = int(len(nodes))
+        gates = None
+        if vcfg.get("pruner", "necessity") == "gates":  # HAGD v2: learned gates over the ranked candidates
+            order = np.asarray(ranking.take(graph.n), dtype=np.int64)
+            nodes, gates = mask_prune(fm, graph, stats, order, prefix_len, data.train or data.discover, evaluate, crit,
+                                      float(scfg.theta), cfg.masks, vcfg, seed)
+            prune = {"removed": max(0, prefix_len - len(nodes)), "deltas": gates.pop("importance"), "rounds": len(gates["trace"]),
+                     "out_of_time": gates["out_of_time"]}
+        elif reached or vcfg.get("prune_unreached", True):
             nodes, prune = necessity_prune(nodes, evaluate, crit, float(vcfg.epsilon), float(scfg.theta), int(vcfg.rounds),
                                           vcfg.get("max_tests"), vcfg.get("max_minutes"))
         else:  # theta out of reach: minimising |C| (Eq. 2) has no feasible target, so the best prefix is kept as is
@@ -165,7 +175,7 @@ def extract_circuit(fm: FeatureModel, graph: AttributionGraph, stats: FeatureSta
         edges = verify_edges(fm, graph, nodes, data.val, cfg.attribution)
         t_valid = time.time() - t2
         info.update({"reached_theta": bool(reached), "trace": trace, "pruned": int(prune["removed"]),
-                     "prefix_nodes": int(len(nodes) + prune["removed"]), "prune_rounds": prune.get("rounds"),
+                     "prefix_nodes": prefix_len, "prune_rounds": prune.get("rounds"), "gates": gates,
                      "prune_out_of_time": prune.get("out_of_time"),
                      "criterion": crit.kind, "val_score": float(crit(evaluate(nodes))),
                      "necessity_deltas": prune["deltas"]})

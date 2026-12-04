@@ -65,8 +65,14 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--experiments", nargs="*", default=None, choices=EXPERIMENTS,
                            help="claims experiments to run (default: claims.experiments)")
             p.add_argument("--report-only", action="store_true", help="only rebuild the claims report from stored results")
+            p.add_argument("--v2", action="store_true",
+                           help="HAGD v2: learned-gate pruning, results under claims_v2/ (config block claims_v2)")
     args = ap.parse_args(argv)
     cfg = load_config(args.profile, _overrides(args))
+    if args.cmd == "claims" and args.v2:  # the claims_v2 block on top (command-line --set values still win)
+        from .config import Cfg, deep_merge
+
+        cfg = Cfg.wrap(deep_merge(deep_merge(cfg.to_dict(), cfg.claims_v2.to_dict()), _overrides(args)))
     if args.cmd in ("run", "claims") and args.models:
         cfg["models"] = [m for m in cfg.models if m in args.models] or list(args.models)
     if args.cmd == "claims":
