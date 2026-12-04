@@ -56,6 +56,14 @@ claims:  # every claims experiment, on tiny budgets (exercises the code, not the
   transcoder_token_factor: 1.2
   transcoder_minutes: 4
   s2s_models: [pythia-70m]
+  random_draws: 3
+  acdc_canonical_models: []  # canonical ACDC is GPT-2 only (unit-tested on the tiny GPT-2)
+  acdc_canonical_tasks: [mod_arith]
+  acdc_canonical_taus: [0.05]
+  acdc_canonical_n: 8
+  acdc_canonical_n_test: 16
+  acdc_canonical_batch: 8
+  acdc_canonical_minutes: 2
   s2s_tasks: [mod_arith]
 masks: {steps_per_stage: 10, bootstrap: 2, min_candidates: 32, t_min: 4, train_examples: 32, batch_size: 16, max_minutes: 3}
 s2s: {steps_per_layer: 6, batch_seqs: 4, max_minutes: 3}

@@ -361,6 +361,16 @@ DEFAULTS: dict[str, Any] = {
         "transcoder_models": ["pythia-1.4b", "pythia-6.9b", "llama-13b"],
         "transcoder_token_factor": 4,
         "transcoder_minutes": 240,
+        # C14: controls - random circuits of the same size (draws per circuit), size-matched baselines, leakage
+        "random_draws": 20,
+        # C15: canonical ACDC (Conmy et al. 2023: edge-level over heads / MLPs, corrupted-input patching, KL)
+        "acdc_canonical_models": ["gpt2-small"],
+        "acdc_canonical_tasks": ["ioi", "mod_arith"],
+        "acdc_canonical_taus": [0.003, 0.01, 0.03, 0.1],
+        "acdc_canonical_n": 64,
+        "acdc_canonical_n_test": 256,
+        "acdc_canonical_batch": 64,
+        "acdc_canonical_minutes": 60,
         # C13: S2S transcoders (method extension, not a paper claim)
         "s2s_models": ["gpt2-small", "pythia-1.4b"],
         "s2s_tasks": ["mod_arith", "factual_qa"],
@@ -380,7 +390,7 @@ DEFAULTS: dict[str, Any] = {
         "claims": {
             "root": "claims_v2",
             "pruner": "gates",
-            "experiments": ["c1", "c3", "c9", "c11", "c12", "c13", "c4", "c7"],
+            "experiments": ["c1", "c3", "c14", "c15", "c9", "c11", "c12", "c13", "c4", "c7"],
             "fallback": ["c10", "c5", "c6", "c8"],
         },
     },

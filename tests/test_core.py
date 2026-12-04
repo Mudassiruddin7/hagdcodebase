@@ -872,3 +872,45 @@ def test_s2s_correspondence_and_finetune(lm, tc, cfg):
     assert all(torch.allclose(w.norm(dim=0), torch.ones(tc2.m), atol=1e-4) for w in tc2.W_dec)  # unit decoder columns
     cc = code_consistency(lm, tc2, c, 0, n_batches=2, ids_stream=stream())
     assert len(cc["code_r2"]) == n_pairs and len(cc["fvu_standardised"]) == len(tc.layers)
+
+
+# ------------------------------------------------------------------ canonical ACDC (c15)
+
+
+def test_edge_gpt2_matches_model_and_patches_edges(lm, cfg):
+    from hagd.baselines.acdc_canonical import EdgeGPT2
+
+    net = EdgeGPT2(lm)
+    g = torch.Generator().manual_seed(0)
+    ids = torch.randint(3, 120, (3, 12), generator=g)
+    ids[:, 0] = 1
+    cor = torch.randint(3, 120, (3, 12), generator=g)
+    cor[:, 0] = 1
+    with torch.no_grad():
+        ref, ref_cor = lm.logits(ids), lm.logits(cor)
+        assert torch.allclose(net.run(ids), ref, atol=1e-4)
+        _, outs = net.run(cor, keep_outputs=True)
+        full = net.full_mask()
+        assert torch.allclose(net.run(ids, full, outs), ref, atol=1e-4)  # every edge present = the clean model
+        none = [torch.zeros_like(m) for m in full]
+        assert torch.allclose(net.run(ids, none, outs), ref_cor, atol=1e-4)  # no edge = the corrupted run
+        one = [m.clone() for m in full]
+        one[-1][0] = False  # embedding -> logits patched: only the direct path changes
+        assert not torch.allclose(net.run(ids, one, outs), ref, atol=1e-6)
+    assert net.n_up[-1] == net.n_send and len(net.receivers) == net.L * (3 * net.H + 1) + 1
+
+
+def test_canonical_acdc_extremes_and_pairs(lm, cfg):
+    from hagd.baselines.acdc_canonical import EdgeGPT2, _Batches, acdc, pair_batches, resample_pairs
+
+    task = get_task("mod_arith", cfg.data)
+    exs = task.make("discover", 16, 0)
+    pairs = resample_pairs(lm, exs, 0)
+    assert pairs and all(a is not b for a, b in pairs)
+    net = EdgeGPT2(lm)
+    data = _Batches(net, pair_batches(lm, pairs, task.kind, 8, 48))
+    keep_all, info_all = acdc(net, data, -1.0)  # nothing is ever good enough to remove
+    assert info_all["edges"] == info_all["edges_total"] and info_all["kl"] == pytest.approx(0.0, abs=1e-6)
+    drop_all, info_none = acdc(net, data, 1e9)  # everything goes
+    assert info_none["edges"] == 0 and info_none["n_nodes"] == 0
+    assert data.accuracy(net, keep_all) == pytest.approx(data.full_accuracy())
