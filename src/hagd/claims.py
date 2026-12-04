@@ -47,17 +47,19 @@ from .gnn import CircuitGNN, heuristic_scores, leaf_auc, make_sample, train_gnn
 from .hierarchy import build_hierarchy
 from .pipeline import ModelContext, Pipeline
 from .replacement import FeatureModel, FeatureStats, nodes_to_dict
+from .s2s import code_consistency, correspondence, s2s_finetune
 from .search import FlatRanking, Traversal
 from .train_transcoder import train_transcoders
+from .transcoder import CrossLayerTranscoder
 from .transfer import transfer_coefficient
 from .utils import free_memory, is_oom, load_json, log, peak_memory_gb, reset_peak_memory, save_json
 
 AT_CHANCE = 0.1  # same rule as the pipeline: accuracy below chance + 10% of the remaining range
-EXPERIMENTS = ("c10", "c1", "c3", "c5", "c6", "c9", "c11", "c12", "c4", "c7", "c8")
+EXPERIMENTS = ("c10", "c1", "c3", "c5", "c6", "c9", "c11", "c12", "c13", "c4", "c7", "c8")
 TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "parity"]
 # Results that depend on a model's stored task adapter: experiment -> position of the model key in the stage path.
 # (c9 / c11 / c12 train their own adapter from a fresh LoRA; c4/gnn, c7 and c10 use no model's adapter directly.)
-STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2}
+STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2, "c13": 2}
 # Model-level prerequisites the claims run takes from the main replication unchanged (never retrained).
 PINNED_STAGES = ("adapter", "transcoder", "transcoder_nocross")
 
@@ -619,6 +621,89 @@ class Claims:
             adapter.load_state_dict(original)
             adapter.enabled = False
 
+    # ================================================================ c13: sparse-to-sparse transcoders
+    def c13(self, ctx: ModelContext) -> None:
+        """S2S fine-tuning (Kaneko, Niwa & Baldwin 2026) of the main run's transcoder, then graphs and circuits
+        built with it, compared with the c1 circuits of the original transcoder (same method, same splits)."""
+        key, c = ctx.key, self.c(ctx.key)
+        rel = f"{self.root}/c13/{key}/transcoder"
+        d = self.run_dir / rel
+
+        def body():
+            base = ctx.transcoder(True)
+            self.stages.restore(rel)  # layers fine-tuned in an earlier session
+            start, state = base, None
+            if (d / "transcoder.safetensors").exists() and (d / "s2s_state.json").exists():
+                start, state = CrossLayerTranscoder.load(d, ctx.lm.device), load_json(d / "s2s_state.json")
+                log.info("c13 %s: resuming S2S with layers %s done", key, state["done"])
+
+            def on_layer(tc_, st_):
+                tc_.save(self.stages.dir(rel), {"s2s": True, "model": key})
+                save_json(d / "s2s_state.json", st_)
+                self.pipe.hub.push(rel, f"{self.pipe.hub.prefix}: {rel} (S2S layer checkpoint)", checkpoints=True, background=True)
+
+            tc2, state = s2s_finetune(ctx.lm, start, ctx.cfg, self.seed, state, on_layer)
+            if not state["complete"]:
+                log.warning("c13 %s: S2S incomplete (%d of %d layers) - continued next session", key, len(state["done"]),
+                            len(tc2.layers))
+                return
+            ev = {"original": {**correspondence(base), **code_consistency(ctx.lm, base, ctx.cfg, self.seed)},
+                  "s2s": {**correspondence(tc2), **code_consistency(ctx.lm, tc2, ctx.cfg, self.seed)},
+                  "history": state["history"], "k_fine": state["k_fine"], "config": ctx.cfg.s2s.to_dict()}
+            tc2.save(d, {"s2s": True, "model": key})
+            save_json(d / "eval.json", ev)
+            summary = {f"{w}_{m}": ev[w][m] for w in ("original", "s2s")
+                       for m in ("mean_top5_ratio", "mean_effective_rank", "mean_code_r2", "mean_fvu_standardised")}
+            log.info("c13 %s: top-5 ratio %.3f -> %.3f, effective rank %.1f -> %.1f, code R2 %.3f -> %.3f, FVU %.3f -> %.3f",
+                     key, *[summary[f"{w}_{m}"] for m in ("mean_top5_ratio", "mean_effective_rank", "mean_code_r2",
+                                                           "mean_fvu_standardised") for w in ("original", "s2s")])
+            self.hub_wait()
+            self.stages.finish(rel, {**summary, "adapter_stamp": self.local_stamp(key)}, checkpoints=True)
+
+        if not (self.done(rel) and (d / "transcoder.safetensors").exists()):
+            self.guard(rel, body)
+        if not (self.done(rel) and (d / "transcoder.safetensors").exists()):
+            return
+        tc2 = CrossLayerTranscoder.load(d, ctx.lm.device)
+        tc2.eval()
+        tc2.requires_grad_(False)
+        for task in c.s2s_tasks:
+            if task not in ctx.tasks or not record_above_chance(self.orig(key, task)):
+                continue
+            crel = f"{self.root}/c13/{key}/{task}"
+            if self.done(crel):
+                continue
+
+            def cbody(task=task, crel=crel):
+                on = bool(ctx.tasks[task].uses_adapter and ctx.lm.adapter is not None)
+                fm = FeatureModel(ctx.lm, tc2, adapter_on=on, positions=str(ctx.cfg.validation.get("positions", "answer")))
+                data = self.data(ctx, task, tag="c13")
+                grel = f"{self.root}/c13/{key}/graphs/{task}"
+                gdir = self.run_dir / grel
+                if self.done(grel) and (gdir / "graph.npz").exists():
+                    graph, stats = AttributionGraph.load(gdir), FeatureStats.load(gdir / "stats.npz", ctx.lm.device)
+                else:
+                    graph, na = build_graph(fm, data.discover, ctx.cfg.attribution, key, task)
+                    graph.save(self.stages.dir(grel))
+                    na.stats.save(gdir / "stats.npz")
+                    stats = na.stats
+                    self.stages.finish(grel, {"n": graph.n, "edges": graph.n_edges, "adapter_stamp": self.local_stamp(key)})
+                res = extract_circuit(fm, graph, stats, data, self.gnn(key), self.circuit_cfg(key, task=task), "full", self.seed)
+                c1 = self.load(f"{self.root}/c1/{key}/{task}") or {}
+                res.update({"experiment": "c13", "status": "ok", "transcoder": "s2s",
+                            "c1_nodes": len(c1.get("nodes", [])) or None,
+                            "c1_preservation": (c1.get("metrics") or {}).get("preservation"),
+                            "graph_edges": int(graph.n_edges), "graph_vertices": int(graph.n)})
+                m = res["metrics"]
+                log.info("c13 %s/%s (S2S transcoder): %d nodes, test phi %.3f (c1 with the original transcoder: %s nodes, %s)",
+                         key, task, m["nodes"], m["preservation"], res["c1_nodes"], res["c1_preservation"])
+                self.save(crel, res, {"status": "ok", "nodes": m["nodes"], "preservation": m["preservation"]})
+
+            self.guard(crel, cbody)
+
+    def hub_wait(self) -> None:
+        self.pipe.hub.wait_background()
+
     # ================================================================ c4: retrained GNN + ablations
     def validated_samples(self) -> list:
         """(graph, circuit) training samples from every model's validated c1 circuits."""
@@ -798,6 +883,9 @@ class Claims:
                         rels += [f"claims/{exp}/{key}/{t}/{s}" for s in ("adapter", "graph")] + [f"{self.root}/{exp}/{key}/{t}/circuit"]
                         if exp == "c12":
                             rels.append(f"{self.root}/{exp}/{key}/{t}/fourier")
+        if "c13" in exps and key in (c.get("s2s_models") or []):
+            rels.append(f"{self.root}/c13/{key}/transcoder")
+            rels += [f"{self.root}/c13/{key}/{t}" for t in c.s2s_tasks if t in tasks and record_above_chance(self.orig(key, t))]
         return rels
 
     def pass_a(self) -> None:
@@ -836,6 +924,8 @@ class Claims:
                                             adapt_over={"full_domain": False, "weight_decay": float(c.fourier_weight_decay),
                                                         "steps": int(c.fourier_steps)},
                                             data_over={"n_train": int(float(c.fourier_train_frac) * p * p)}, fourier=True)
+                if "c13" in exps and key in (c.get("s2s_models") or []):
+                    self.c13(ctx)
             finally:
                 ctx.close()
 
