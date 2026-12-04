@@ -170,6 +170,12 @@ def collect(run_dir: Path, cfg) -> dict:
                     D["ablations"].setdefault((task, v), []).append(r)
             name = "hierarchical" if v == "full" else f"ablation_{v}"
             D["orig_ablations"][(task, v)] = _load(run_dir, f"{am}/circuits/{task}/{name}", "circuit.json")
+    # C13 (method extension): sparse-to-sparse transcoders and the circuits built with them
+    D["c13_tc"], D["c13"] = {}, {}
+    for key in (cfg.claims.get("s2s_models") or []):
+        D["c13_tc"][key] = _load(run_dir, f"claims/c13/{key}/transcoder", "eval.json")
+        for task in (cfg.claims.get("s2s_tasks") or []):
+            D["c13"][(key, task)] = _load(run_dir, f"claims/c13/{key}/{task}")
     return D
 
 
@@ -532,6 +538,20 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
                                                                                         ("hagd", "attribution_patching", "sparse_probing", "random"))})
     v2 = root != "claims"
     fallback = ", ".join(cfg.claims.get("fallback") or ()) or "none"
+    c13_rows = []
+    for key, ev in D.get("c13_tc", {}).items():
+        if not ev:
+            continue
+        o, n = ev["original"], ev["s2s"]
+        row = {"Model": key, "Top-5 ratio (orig → S2S)": f"{_f(o['mean_top5_ratio'])} → {_f(n['mean_top5_ratio'])}",
+               "Eff. rank": f"{o['mean_effective_rank']:.1f} → {n['mean_effective_rank']:.1f}",
+               "Code R²": f"{_f(o['mean_code_r2'])} → {_f(n['mean_code_r2'])}",
+               "FVU": f"{_f(o['mean_fvu_standardised'])} → {_f(n['mean_fvu_standardised'])}"}
+        for (k2, task), r in D.get("c13", {}).items():
+            if k2 == key and r and r.get("status") == "ok":
+                row[f"{task}: nodes, φ (c1 → S2S)"] = (f"{r.get('c1_nodes')}, {_f(r.get('c1_preservation'))} → "
+                                                       f"{r['metrics']['nodes']}, {_f(r['metrics']['preservation'])}")
+        c13_rows.append(row)
     md = [f"# HAGD claims experiments{' - HAGD v2 (learned-gate pruning)' if v2 else ''}\n",
           *([f"Results under `{root}/`: circuits are minimised with learned hard-concrete gates over HAGD's ranked "
              f"candidates (`hagd.masks`) instead of Eq. 9. Taken unchanged from the v1 run: {fallback}. "
@@ -541,6 +561,12 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
           "shown, applied mechanically to the held-out results.\n",
           _md(rows, ["#", "Claim", "Paper", "Main run", "Claims run", "Verdict", "Rule"]),
           "\n## C1 — circuits under the paper's criterion\n", _md(c1_rows, list(c1_rows[0]) if c1_rows else ["—"]) if c1_rows else "_pending_\n",
-          "\n## C3 — equal-budget comparison\n", _md(c3_rows, list(c3_rows[0])) if c3_rows else "_pending_\n"]
+          "\n## C3 — equal-budget comparison\n", _md(c3_rows, list(c3_rows[0])) if c3_rows else "_pending_\n",
+          "\n## C13 — sparse-to-sparse transcoders (method extension; Kaneko, Niwa & Baldwin 2026)\n",
+          "Each dictionary is fine-tuned from the output backwards so that decoding layer t's code, running the frozen "
+          "model to the next instrumented layer and encoding recovers that layer's code (S2S Phase 2), keeping the "
+          "reconstruction term; graphs and circuits are then rebuilt with it. Top-5 ratio (higher) and effective rank "
+          "(lower) are S2S Eq. 12 / 14; code R² is the held-out share of the next layer's code recovered.\n",
+          _md(c13_rows, list(dict.fromkeys(k for r in c13_rows for k in r))) if c13_rows else "_pending_\n"]
     (out / "README.md").write_text("\n".join(md), encoding="utf-8")
     return out

@@ -55,4 +55,7 @@ claims:  # every claims experiment, on tiny budgets (exercises the code, not the
   transcoder_models: [pythia-70m]
   transcoder_token_factor: 1.2
   transcoder_minutes: 4
+  s2s_models: [pythia-70m]
+  s2s_tasks: [mod_arith]
 masks: {steps_per_stage: 10, bootstrap: 2, min_candidates: 32, t_min: 4, train_examples: 32, batch_size: 16, max_minutes: 3}
+s2s: {steps_per_layer: 6, batch_seqs: 4, max_minutes: 3}

@@ -274,6 +274,18 @@ DEFAULTS: dict[str, Any] = {
         "max_minutes": 90,
         "gradient_checkpointing": False,
     },
+    # Sparse-to-sparse fine-tuning of trained transcoders (Kaneko, Niwa & Baldwin 2026; s2s.py), claims c13.
+    # Their Phase 2: Adam with cosine annealing, lr 1e-4, batches of 4,096 tokens; here fewer updates per
+    # layer (steps_per_layer) at a slightly higher rate.  k_fine None = keep the dictionary's k.
+    "s2s": {
+        "steps_per_layer": 600,
+        "lr": 2e-4,
+        "k_fine": None,
+        "recon_weight": 1.0,  # keep reconstructing the layer itself (the attribution graphs' replacement model)
+        "kl_weight": 1.0,  # weight of the S2S term (code match, or output KL at the last layer)
+        "batch_seqs": 32,
+        "max_minutes": 180,
+    },
     "baselines": {
         "methods": ["attribution_patching", "sparse_probing", "acdc", "exhaustive"],
         "tasks": ["mod_arith"],  # Table II is reported on modular arithmetic
@@ -349,6 +361,9 @@ DEFAULTS: dict[str, Any] = {
         "transcoder_models": ["pythia-1.4b", "pythia-6.9b", "llama-13b"],
         "transcoder_token_factor": 4,
         "transcoder_minutes": 240,
+        # C13: S2S transcoders (method extension, not a paper claim)
+        "s2s_models": ["gpt2-small", "pythia-1.4b"],
+        "s2s_tasks": ["mod_arith", "factual_qa"],
         # Hub commit holding the task adapters the main replication's graphs and circuits were built with.
         # The claims run always uses exactly those adapters (restoring them if the Hub copy was replaced) and
         # stamps every model-specific result with the adapter it used; results with another stamp are redone.
@@ -365,7 +380,7 @@ DEFAULTS: dict[str, Any] = {
         "claims": {
             "root": "claims_v2",
             "pruner": "gates",
-            "experiments": ["c1", "c3", "c9", "c11", "c12", "c4", "c7"],
+            "experiments": ["c1", "c3", "c9", "c11", "c12", "c13", "c4", "c7"],
             "fallback": ["c10", "c5", "c6", "c8"],
         },
     },

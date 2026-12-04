@@ -20,3 +20,4 @@ runs/
 
 # marimo session state
 __marimo__/
+runs_local/

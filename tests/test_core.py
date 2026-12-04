@@ -827,3 +827,48 @@ def test_mask_prune_end_to_end(lm, tc, cfg):
     # nothing passes: the best-scoring set seen, and training stops after `patience` misses
     nodes2, info2 = mask_prune(fm, g, na.stats, order, prefix, train, evaluate, crit, 1e9, c.masks, c.validation, 0)
     assert info2["source"] == "best_unreached" and len(info2["trace"]) == 2 and len(nodes2) > 0
+
+
+# ------------------------------------------------------------------ sparse-to-sparse transcoders (c13)
+
+
+def test_s2s_correspondence_and_finetune(lm, tc, cfg):
+    import copy as _copy
+
+    from hagd.config import Cfg, deep_merge
+    from hagd.s2s import _layer_loss, code_consistency, correspondence, s2s_finetune
+
+    cor = correspondence(tc, chunk=7)
+    n_pairs = len(tc.layers) - 1
+    assert len(cor["top5_ratio"]) == len(cor["effective_rank"]) == n_pairs
+    assert all(0 < x <= 1 + 1e-6 for x in cor["top5_ratio"]) and all(1 <= x <= tc.m + 1e-6 for x in cor["effective_rank"])
+
+    def stream():
+        g = torch.Generator().manual_seed(0)
+        while True:
+            ids = torch.randint(3, 120, (4, 16), generator=g)
+            ids[:, 0] = 1
+            yield ids
+
+    # the S2S loss of layer t reaches layer t's dictionary only
+    work = _copy.deepcopy(tc)
+    for p in work.parameters():
+        p.requires_grad_(False)
+    for p in (work.W_enc[0], work.b_enc[0], work.W_dec[0]):
+        p.requires_grad_(True)
+    loss, st = _layer_loss(lm, work, next(stream()), 0, work.k, 1.0, 1.0)
+    loss.backward()
+    assert np.isfinite(st["s2s"]) and np.isfinite(st["recon"]) and work.W_dec[0].grad is not None
+    assert work.W_dec[1].grad is None
+
+    before = [w.detach().clone() for w in tc.W_dec]
+    c = Cfg.wrap(deep_merge(cfg.to_dict(), {"s2s": {"steps_per_layer": 3, "batch_seqs": 4}}))
+    done_calls = []
+    tc2, state = s2s_finetune(lm, tc, c, 0, None, lambda t, s: done_calls.append(list(s["done"])), ids_stream=stream())
+    assert state["complete"] and state["done"] == list(reversed(range(len(tc.layers))))  # last layer first
+    assert len(done_calls) == len(tc.layers) and len(state["history"]) == len(tc.layers)
+    assert all(torch.equal(a, w.detach()) for a, w in zip(before, tc.W_dec))  # the original is untouched
+    assert any(not torch.equal(a, w.detach()) for a, w in zip(before, tc2.W_dec))
+    assert all(torch.allclose(w.norm(dim=0), torch.ones(tc2.m), atol=1e-4) for w in tc2.W_dec)  # unit decoder columns
+    cc = code_consistency(lm, tc2, c, 0, n_batches=2, ids_stream=stream())
+    assert len(cc["code_r2"]) == n_pairs and len(cc["fvu_standardised"]) == len(tc.layers)
