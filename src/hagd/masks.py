@@ -175,7 +175,7 @@ def mask_prune(fm: FeatureModel, graph, stats: FeatureStats, order: np.ndarray, 
             res = evaluate(nodes)
             score = float(crit(res))
             trace.append({"stage": stage, "size": int(t), "score": score, "acc": res["acc"], "loss": res["loss"], "train_kl": kl,
-                          "expected_size": float(np.mean([float(g.expected_size()) for g in tr.gates]))})
+                          "expected_size": float(np.mean([float(g.expected_size().detach()) for g in tr.gates]))})
             if score >= theta:
                 passing.append(nodes)
                 fails = 0
