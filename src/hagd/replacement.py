@@ -89,6 +89,43 @@ class Intervention:
         return torch.where(token_mask.unsqueeze(-1), x_new, x)
 
 
+class SoftIntervention:
+    """``restrict`` with continuous weights (HAGD v2 gate training).
+
+    For the candidate features ``idx[li]`` of each layer, f' = base + w * (f - base) with w in [0, 1]
+    (w = 1 keeps the feature, w = 0 ablates it); every other feature is ablated, as in ``restrict``.
+    Differentiable in ``w``, so gates can be trained through the frozen model.  With 0/1 weights it is
+    exactly ``Intervention(mode="restrict")`` on the features whose weight is 1.
+    """
+
+    def __init__(self, fm: "FeatureModel", stats: FeatureStats, idx: list[torch.Tensor], weights: list[torch.Tensor],
+                 error: str = "clean", ablation: str = "mean") -> None:
+        assert error in ("clean", "mean", "zero") and ablation in ("mean", "zero")
+        assert len(idx) == len(weights) == fm.n_layers
+        self.fm, self.stats, self.error, self.ablation = fm, stats, error, ablation
+        dev = fm.lm.device
+        self.idx = [torch.as_tensor(i, dtype=torch.long, device=dev) for i in idx]
+        self.weights = weights
+
+    def apply(self, h: torch.Tensor, li: int, token_mask: torch.Tensor) -> torch.Tensor:
+        tc, st = self.fm.tc, self.stats
+        x = h.float()
+        f = tc.encode(x, li)
+        base = st.mean[li] if self.ablation == "mean" else torch.zeros_like(st.mean[li])
+        delta = base - f  # every feature ablated ...
+        idx = self.idx[li]
+        if idx.numel():  # ... except the candidates' weighted share: f' = base + w (f - base)
+            keep = self.weights[li].to(f.dtype) * (f[..., idx] - base[idx])
+            delta = delta.index_add(delta.dim() - 1, idx, keep)
+        if self.error == "clean":
+            x_new = x + tc.decode_delta(delta, li)
+        elif self.error == "mean":
+            x_new = tc.decode(f + delta, li) + st.err_mean[li]
+        else:
+            x_new = tc.decode(f + delta, li)
+        return torch.where(token_mask.unsqueeze(-1), x_new, x)
+
+
 class FeatureModel:
     def __init__(self, lm: LM, tc: CrossLayerTranscoder, adapter_on: bool = False, positions: str = "answer") -> None:
         assert positions in ("answer", "all")
@@ -102,7 +139,7 @@ class FeatureModel:
         return batch.sites(self.positions)
 
     # ------------------------------------------------------------------ forward
-    def forward(self, batch: TaskBatch, iv: Intervention | None = None) -> torch.Tensor:
+    def forward(self, batch: TaskBatch, iv: "Intervention | SoftIntervention | None" = None) -> torch.Tensor:
         fns = {}
         if iv is not None:
             tm = self.sites(batch)

@@ -753,3 +753,77 @@ def test_node_attribution_splits_a_batch_that_runs_out_of_memory(lm, tc, cfg, mo
     assert split.n_examples == whole.n_examples == 16
     for a, b in zip(whole.attr_abs + whole.ie, split.attr_abs + split.ie):
         assert torch.allclose(a, b, atol=1e-5, rtol=1e-4)
+
+
+# ------------------------------------------------------------------ HAGD v2: learned gates
+
+
+def test_soft_intervention_matches_restrict_at_0_1_weights(lm, tc, cfg):
+    from hagd.replacement import SoftIntervention
+
+    _, batches = _batches(lm, cfg)
+    fm = FeatureModel(lm, tc)
+    g, na = build_graph(fm, batches, cfg.attribution, "tiny", "mod_arith")
+    b = batches[0].to(lm.device)
+    rng = np.random.default_rng(0)
+    cand = rng.permutation(g.n)[: max(4, g.n // 2)]
+    keep = cand[: len(cand) // 2]
+    idx = [torch.as_tensor(g.node_feat[cand[g.node_layer[cand] == li]]) for li in range(fm.n_layers)]
+    w = [torch.as_tensor(np.isin(cand[g.node_layer[cand] == li], keep).astype(np.float32)) for li in range(fm.n_layers)]
+    with torch.no_grad():
+        soft = fm.forward(b, SoftIntervention(fm, na.stats, idx, w))
+        hard = fm.forward(b, fm.intervention(na.stats, nodes_to_dict(g.node_layer, g.node_feat, keep), mode="restrict"))
+        empty_soft = fm.forward(b, SoftIntervention(fm, na.stats, idx, [torch.zeros_like(x) for x in w]))
+        empty = fm.forward(b, fm.intervention(na.stats, {}, mode="restrict"))
+    assert torch.allclose(soft, hard, atol=1e-4) and torch.allclose(empty_soft, empty, atol=1e-4)
+
+    # differentiable in the weights
+    wg = [x.clone().requires_grad_(True) for x in w]
+    from hagd.data.tasks import score_batch
+
+    score_batch(fm.forward(b, SoftIntervention(fm, na.stats, idx, wg)), b)["loss"].mean().backward()
+    assert any(x.grad is not None and float(x.grad.abs().sum()) > 0 for x in wg)
+
+
+def test_gate_helpers():
+    from hagd.masks import Gates, combine, size_schedule
+
+    assert size_schedule(100, 8, 0.7) == [70, 49, 34, 23, 16, 11, 8]
+    assert size_schedule(6, 8, 0.7) == []
+    g = Gates(torch.linspace(3, -3, 50))
+    w = g.weights(g.noise())
+    assert w.min() >= 0 and w.max() <= 1
+    assert 30 < float(g.expected_size()) < 45  # ~73% start open: the stretch shifts P(open) by ~1.6 logits
+    # two runs agree on 0 and 1; candidate 2 is in both top-3, candidate 3 only in one
+    orders = [np.array([0, 1, 2, 3, 4]), np.array([1, 0, 3, 2, 4]), np.array([0, 1, 2, 4, 3])]
+    assert sorted(combine(orders, 3).tolist()) == [0, 1, 2]
+    assert combine(orders[:1], 2).tolist() == [0, 1]
+
+
+def test_mask_prune_end_to_end(lm, tc, cfg):
+    from hagd.config import Cfg, deep_merge
+    from hagd.extract import TaskData, make_criterion, make_evaluator
+    from hagd.masks import mask_prune
+    from hagd.search import FlatRanking
+
+    task, batches = _batches(lm, cfg, n=24)
+    _, val = _batches(lm, cfg, split="val", n=16)
+    _, train = _batches(lm, cfg, split="train", n=16)
+    fm = FeatureModel(lm, tc)
+    g, na = build_graph(fm, batches, cfg.attribution, "tiny", "mod_arith")
+    data = TaskData(task, batches, val, val, train=train)
+    data.ensure_refs(fm)
+    c = Cfg.wrap(deep_merge(cfg.to_dict(), {"masks": {"steps_per_stage": 3, "bootstrap": 2, "min_candidates": 8,
+                                                       "candidate_factor": 2.0, "t_min": 2, "patience": 2}}))
+    evaluate = make_evaluator(fm, na.stats, g, val, c.validation)
+    crit = make_criterion(data, evaluate, c)
+    order = np.asarray(FlatRanking(g.node_attr_abs).take(g.n), dtype=np.int64)
+    prefix = min(g.n, 6)
+    # every size passes: the smallest schedule point is chosen
+    nodes, info = mask_prune(fm, g, na.stats, order, prefix, train, evaluate, crit, -1e9, c.masks, c.validation, 0)
+    assert info["source"] == "gates" and len(nodes) == min(info["sizes"]) and set(nodes) <= set(order[:info["candidates"]])
+    assert info["bootstrap"] == 2 and len(info["trace"]) == len(info["sizes"])
+    assert all(np.isfinite(t["train_kl"]) for t in info["trace"])
+    # nothing passes: the best-scoring set seen, and training stops after `patience` misses
+    nodes2, info2 = mask_prune(fm, g, na.stats, order, prefix, train, evaluate, crit, 1e9, c.masks, c.validation, 0)
+    assert info2["source"] == "best_unreached" and len(info2["trace"]) == 2 and len(nodes2) > 0

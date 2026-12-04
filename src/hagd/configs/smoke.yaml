@@ -55,3 +55,4 @@ claims:  # every claims experiment, on tiny budgets (exercises the code, not the
   transcoder_models: [pythia-70m]
   transcoder_token_factor: 1.2
   transcoder_minutes: 4
+masks: {steps_per_stage: 10, bootstrap: 2, min_candidates: 32, t_min: 4, train_examples: 32, batch_size: 16, max_minutes: 3}

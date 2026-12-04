@@ -249,6 +249,30 @@ DEFAULTS: dict[str, Any] = {
         # Both the `clean` and `mean` preservation are always reported, with the empty-circuit baseline.
         "error_mode": "clean",
         "bootstrap": 1000,
+        # how the ranked prefix is minimised: "necessity" = Eq. 9 one feature at a time (v1);
+        # "gates" = learned hard-concrete gates over the ranked candidates (HAGD v2, see masks.py)
+        "pruner": "necessity",
+    },
+    # HAGD v2 gate training (validation.pruner = "gates"): candidates = the top max(min_candidates,
+    # candidate_factor x prefix) of HAGD's ranking; target sizes shrink by `shrink` per stage down to t_min;
+    # `bootstrap` runs on resampled train batches are combined by selection frequency; training stops after
+    # `patience` stages in a row miss theta on the validation split.
+    "masks": {
+        "candidate_factor": 2.0,
+        "min_candidates": 256,
+        "t_min": 8,
+        "shrink": 0.7,
+        "steps_per_stage": 100,
+        "lr": 0.1,
+        "rho": 50.0,  # weight of the expected-size penalty ((E|C| - target) / n)^2
+        "init_high": 3.0,  # initial gate logits run linearly from init_high (rank 1) to init_low (last)
+        "init_low": -3.0,
+        "bootstrap": 3,
+        "patience": 2,
+        "train_examples": 512,  # separate train split (never used for selection or reporting)
+        "batch_size": 16,
+        "max_minutes": 90,
+        "gradient_checkpointing": False,
     },
     "baselines": {
         "methods": ["attribution_patching", "sparse_probing", "acdc", "exhaustive"],
@@ -330,6 +354,20 @@ DEFAULTS: dict[str, Any] = {
         # stamps every model-specific result with the adapter it used; results with another stamp are redone.
         # None = use the stored adapter as it is.
         "adapter_revision": None,
+        # where results go: "claims" (v1) or e.g. "claims_v2"; experiments listed in `fallback` are not re-run
+        # under this root and the report takes them from "claims" (they do not depend on the method version)
+        "root": "claims",
+        "fallback": [],
+        "pruner": None,  # None = validation.pruner
+    },
+    # `hagd claims --v2`: HAGD v2 (gate pruning), its own result root, v1 results untouched
+    "claims_v2": {
+        "claims": {
+            "root": "claims_v2",
+            "pruner": "gates",
+            "experiments": ["c1", "c3", "c9", "c11", "c12", "c4", "c7"],
+            "fallback": ["c10", "c5", "c6", "c8"],
+        },
     },
     "model_overrides": {},
 }

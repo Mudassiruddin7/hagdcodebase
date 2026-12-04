@@ -65,7 +65,7 @@ PINNED_STAGES = ("adapter", "transcoder", "transcoder_nocross")
 def stamp_model(rel: str, ablation_model: str | None = None) -> str | None:
     """The model whose stored task adapter the claims result at ``rel`` was computed with (None: no such model)."""
     parts = rel.strip("/").split("/")
-    if len(parts) < 3 or parts[0] != "claims":
+    if len(parts) < 3 or not parts[0].startswith("claims"):
         return None
     if parts[1] == "c4" and parts[2] == "ablations":
         return ablation_model
@@ -145,7 +145,7 @@ def key_frequency_stats(fourier: dict) -> dict:
 
 class Claims:
     def __init__(self, cfg, experiments: list[str] | None = None) -> None:
-        self.pipe = Pipeline(cfg, log_name="claims.log")
+        self.pipe = Pipeline(cfg, log_name=f"{cfg.claims.get('root') or 'claims'}.log")
         self.cfg, self.stages, self.run_dir = cfg, self.pipe.stages, self.pipe.run_dir
         self.experiments = list(experiments or cfg.claims.experiments)
         unknown = set(self.experiments) - set(EXPERIMENTS)
@@ -153,6 +153,7 @@ class Claims:
             raise ValueError(f"unknown experiments {sorted(unknown)}; known: {EXPERIMENTS}")
         self.seed = int(cfg.seed)
         self._samples = None
+        self.root = str(cfg.claims.get("root") or "claims")  # "claims" (v1) or the v2 root
         self._target: dict[str, str | None] = {}  # model -> stamp of the adapter at claims.adapter_revision
         self._pinned: set[str] = set()
         self._stale: set[str] = set()
@@ -230,7 +231,7 @@ class Claims:
         parts = rel.split("/")
         if len(parts) == 5 and parts[1] == "c3" and self.stages.result(rel).get("status") == "no_c1_circuit":
             # an older run recorded "no circuit" when the c1 stage had merely failed: redo it once c1 exists
-            c1 = self.load(f"claims/c1/{parts[3]}/{parts[4]}")
+            c1 = self.load(f"{parts[0]}/c1/{parts[3]}/{parts[4]}")
             if c1 and c1.get("status") == "ok":
                 return False
         key = stamp_model(rel, self.c().ablation_model)
@@ -269,7 +270,12 @@ class Claims:
             "search": {"criterion": c.criterion},
             "validation": {"epsilon": float(c.epsilon), "rounds": int(c.prune_rounds), "max_tests": None,
                            "max_minutes": float(prune_minutes if prune_minutes is not None else c.prune_minutes),
-                           "prune_unreached": False}}))
+                           "prune_unreached": False, "pruner": self.pruner(key)}}))
+
+    def pruner(self, key: str | None = None) -> str:
+        """"necessity" (v1, Eq. 9) or "gates" (v2): claims.pruner, else validation.pruner."""
+        m = for_model(self.cfg, key) if key else self.cfg
+        return str(m.claims.get("pruner") or m.validation.get("pruner", "necessity"))
 
     def data(self, ctx: ModelContext, task: str, n_val: int | None = None, n_test: int | None = None,
              tag: str = "claims") -> TaskData:
@@ -280,8 +286,12 @@ class Claims:
         k = (task, n_val, n_test, tag)
         if k not in cache:
             d, t = ctx.cfg.data, ctx.tasks[task]
-            mk = lambda split, n: task_batches(ctx.lm, t, split, int(n), int(d.batch_size), int(d.max_len), int(ctx.cfg.seed))  # noqa: E731
+            mk = lambda split, n, bs=int(d.batch_size): task_batches(ctx.lm, t, split, int(n), bs, int(d.max_len),  # noqa: E731
+                                                                   int(ctx.cfg.seed))
             cache[k] = TaskData(t, ctx.task_data(task).discover, mk("val", n_val), mk("test", n_test))
+            if self.pruner(ctx.key) == "gates":  # v2: gates train on their own split (never selected on or reported)
+                mc = ctx.cfg.masks
+                cache[k].train = mk("train", int(mc.train_examples), min(int(d.batch_size), int(mc.batch_size)))
         return cache[k]
 
     def open(self, key: str) -> ModelContext | None:
@@ -295,8 +305,8 @@ class Claims:
 
     def gnn(self, key: str, retrained: bool = False) -> CircuitGNN | None:
         if retrained:
-            d = self.run_dir / "claims" / "c4" / "gnn" / key
-            if self.done(f"claims/c4/gnn/{key}") and (d / "gnn.safetensors").exists():
+            d = self.run_dir / self.root / "c4" / "gnn" / key
+            if self.done(f"{self.root}/c4/gnn/{key}") and (d / "gnn.safetensors").exists():
                 g = CircuitGNN.load(d)
                 if g.meta.get("trained"):
                     g.name = f"claims-loo-{key}"
@@ -311,7 +321,7 @@ class Claims:
 
     # ================================================================ c10: Theorem 1 on real graphs
     def c10(self) -> None:
-        rel = "claims/c10"
+        rel = f"{self.root}/c10"
         if self.done(rel):
             return
 
@@ -365,7 +375,7 @@ class Claims:
 
     # ================================================================ c1: paper-criterion circuits
     def c1(self, ctx: ModelContext, task: str) -> None:
-        rel = f"claims/c1/{ctx.key}/{task}"
+        rel = f"{self.root}/c1/{ctx.key}/{task}"
         if self.done(rel):
             return
         orig = self.orig(ctx.key, task)
@@ -390,12 +400,12 @@ class Claims:
 
     # ================================================================ c3: equal-budget comparison
     def c3(self, ctx: ModelContext, task: str, gnn: CircuitGNN | None, tag: str) -> None:
-        rel = f"claims/c3/{tag}/{ctx.key}/{task}"
+        rel = f"{self.root}/c3/{tag}/{ctx.key}/{task}"
         if task not in ctx.tasks:
             return
         if self.done(rel):
             return
-        c1 = self.load(f"claims/c1/{ctx.key}/{task}")
+        c1 = self.load(f"{self.root}/c1/{ctx.key}/{task}")
         if c1 is None:
             return  # c1 not finished (e.g. it failed this session): nothing to compare yet, retried next session
         if c1.get("status") != "ok":
@@ -453,7 +463,7 @@ class Claims:
 
     # ================================================================ c5: ACDC
     def c5_probe(self, ctx: ModelContext) -> None:
-        rel = f"claims/c5/{ctx.key}/probe"
+        rel = f"{self.root}/c5/{ctx.key}/probe"
         if self.done(rel) or not record_above_chance(self.orig(ctx.key, "mod_arith")):
             return
 
@@ -507,7 +517,7 @@ class Claims:
             return
         c = self.c(ctx.key)
         for p in c.acdc_pools:
-            rel = f"claims/c5/{ctx.key}/pool{int(p)}"
+            rel = f"{self.root}/c5/{ctx.key}/pool{int(p)}"
             if self.done(rel):
                 continue
 
@@ -525,7 +535,7 @@ class Claims:
 
     # ================================================================ c6: exhaustive search
     def c6(self, ctx: ModelContext) -> None:
-        rel = f"claims/c6/{ctx.key}"
+        rel = f"{self.root}/c6/{ctx.key}"
         if self.done(rel) or not record_above_chance(self.orig(ctx.key, "mod_arith")):
             return
 
@@ -548,8 +558,10 @@ class Claims:
     def adapter_experiment(self, ctx: ModelContext, exp: str, task: str, adapt_over: dict | None = None,
                            data_over: dict | None = None, fourier: bool = False) -> None:
         """Train a task adapter, then build the attribution graph and the c1-style circuit with it."""
-        base = f"claims/{exp}/{ctx.key}/{task}"
-        rels = [f"{base}/adapter", f"{base}/graph", f"{base}/circuit"] + ([f"{base}/fourier"] if fourier else [])
+        base = f"{self.root}/{exp}/{ctx.key}/{task}"
+        # the task adapter and its graph do not depend on the method version: always the v1 ("claims") stages
+        v1 = f"claims/{exp}/{ctx.key}/{task}"
+        rels = [f"{v1}/adapter", f"{v1}/graph", f"{base}/circuit"] + ([f"{base}/fourier"] if fourier else [])
         if all(self.done(r) for r in rels) or task not in ctx.tasks:
             return
         lm, c = ctx.lm, self.c(ctx.key)
@@ -615,7 +627,7 @@ class Claims:
             out = []
             for key in self.cfg.models:
                 for task in self.tasks(key):
-                    rec = self.load(f"claims/c1/{key}/{task}")
+                    rec = self.load(f"{self.root}/c1/{key}/{task}")
                     if not rec or rec.get("status") != "ok" or not rec.get("reached_theta"):
                         continue
                     if not self.stages.done(f"{key}/graphs/{task}"):
@@ -633,13 +645,13 @@ class Claims:
 
     def c4_gnns(self) -> None:
         targets = list(dict.fromkeys(self.pass2_models() + [self.c().ablation_model]))
-        todo = [t for t in targets if t in self.cfg.models and not self.done(f"claims/c4/gnn/{t}")]
+        todo = [t for t in targets if t in self.cfg.models and not self.done(f"{self.root}/c4/gnn/{t}")]
         if not todo:
             return
         samples = self.validated_samples()
         labels = self.pipe._label_samples(None)
         for t in todo:
-            rel = f"claims/c4/gnn/{t}"
+            rel = f"{self.root}/c4/gnn/{t}"
 
             def body(t=t, rel=rel):
                 train = [s for s in samples + labels if s.model != t]
@@ -663,7 +675,7 @@ class Claims:
             data = self.data(ctx, task, n_test=int(c.ablation_n_test), tag="ablation")
             for variant in ctx.cfg.ablations.configs:
                 for seed in range(int(c.ablation_seeds)):
-                    rel = f"claims/c4/ablations/{task}/{variant}/s{seed}"
+                    rel = f"{self.root}/c4/ablations/{task}/{variant}/s{seed}"
                     if self.done(rel):
                         continue
 
@@ -688,7 +700,7 @@ class Claims:
 
     # ================================================================ c7: transfer
     def c7(self) -> None:
-        rel = "claims/c7"
+        rel = f"{self.root}/c7"
         if self.done(rel):
             return
 
@@ -700,7 +712,7 @@ class Claims:
             hiers = {}
             for src, dst in pairs:
                 for task in self.cfg.transfer.tasks:
-                    recs = [self.load(f"claims/c1/{m}/{task}") for m in (src, dst)]
+                    recs = [self.load(f"{self.root}/c1/{m}/{task}") for m in (src, dst)]
                     if not all(r and r.get("status") == "ok" and r.get("nodes") for r in recs):
                         continue
                     if not all(self.stages.done(f"{m}/graphs/{task}") for m in (src, dst)):
@@ -741,7 +753,7 @@ class Claims:
         for key in c.transcoder_models:
             if key not in self.cfg.models:
                 continue
-            rel = f"claims/c8/{key}/transcoder"
+            rel = f"{self.root}/c8/{key}/transcoder"
             if self.done(rel):
                 continue
 
@@ -768,24 +780,24 @@ class Claims:
         tasks = self.tasks(key)
         rels = []
         if "c1" in exps:
-            rels += [f"claims/c1/{key}/{t}" for t in tasks]
+            rels += [f"{self.root}/c1/{key}/{t}" for t in tasks]
         if "c3" in exps:
-            rels += [f"claims/c3/orig/{key}/{t}" for t in c.c3_tasks if t in tasks]
+            rels += [f"{self.root}/c3/orig/{key}/{t}" for t in c.c3_tasks if t in tasks]
         mod_ok = record_above_chance(self.orig(key, "mod_arith"))
         if "c5" in exps and mod_ok:
-            rels.append(f"claims/c5/{key}/probe")
+            rels.append(f"{self.root}/c5/{key}/probe")
             if key in c.acdc_sweep_models:
-                rels += [f"claims/c5/{key}/pool{int(p)}" for p in c.acdc_pools]
+                rels += [f"{self.root}/c5/{key}/pool{int(p)}" for p in c.acdc_pools]
         if "c6" in exps and key in c.exhaustive_models and mod_ok:
-            rels.append(f"claims/c6/{key}")
+            rels.append(f"{self.root}/c6/{key}")
         for exp, models, tasks_ in (("c9", c.parity_models, ["parity"]), ("c11", c.language_adapter_models, c.language_adapter_tasks),
                                     ("c12", c.fourier_models, ["mod_arith"])):
             if exp in exps and key in models:
                 for t in tasks_:
                     if t in tasks:
-                        rels += [f"claims/{exp}/{key}/{t}/{s}" for s in ("adapter", "graph", "circuit")]
+                        rels += [f"claims/{exp}/{key}/{t}/{s}" for s in ("adapter", "graph")] + [f"{self.root}/{exp}/{key}/{t}/circuit"]
                         if exp == "c12":
-                            rels.append(f"claims/{exp}/{key}/{t}/fourier")
+                            rels.append(f"{self.root}/{exp}/{key}/{t}/fourier")
         return rels
 
     def pass_a(self) -> None:
@@ -831,10 +843,10 @@ class Claims:
         exps = set(self.experiments)
         c = self.c()
         for key in self.pass2_models():
-            rels = [f"claims/c3/loo/{key}/{t}" for t in c.c3_tasks if t in self.tasks(key)] if "c3" in exps else []
+            rels = [f"{self.root}/c3/loo/{key}/{t}" for t in c.c3_tasks if t in self.tasks(key)] if "c3" in exps else []
             if "c4" in exps and key == c.ablation_model:
                 ac = self.c(key)
-                rels += [f"claims/c4/ablations/{t}/{v}/s{s}" for t in ac.ablation_tasks if t in self.tasks(key)
+                rels += [f"{self.root}/c4/ablations/{t}/{v}/s{s}" for t in ac.ablation_tasks if t in self.tasks(key)
                          for v in for_model(self.cfg, key).ablations.configs for s in range(int(ac.ablation_seeds))]
             if not rels or all(self.done(r) for r in rels):
                 continue
@@ -855,7 +867,7 @@ class Claims:
         """c1 stages not finished (failed or never run): c4 / c7 / pass B are built on all of them."""
         if "c1" not in self.experiments:
             return []
-        return [f"claims/c1/{k}/{t}" for k in self.cfg.models for t in self.tasks(k) if not self.done(f"claims/c1/{k}/{t}")]
+        return [f"{self.root}/c1/{k}/{t}" for k in self.cfg.models for t in self.tasks(k) if not self.done(f"{self.root}/c1/{k}/{t}")]
 
     def run(self) -> None:
         exps = set(self.experiments)
@@ -889,5 +901,5 @@ class Claims:
         self.pipe.hub.flush_pending()
         self.pipe.hub.pull_matching((".json",))
         out = build_claims_report(self.run_dir, self.cfg, current=self.done)
-        self.pipe.hub.push("claims/report")
+        self.pipe.hub.push(f"{self.root}/report")
         log.info("claims report written to %s", out)

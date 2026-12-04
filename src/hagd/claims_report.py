@@ -32,11 +32,18 @@ def _done(d: Path) -> bool:
 # Set by build_claims_report: rel -> whether a finished claims result is still current (e.g. made with the
 # task adapter the main run used).  Results that are not are left out, exactly as if they were missing.
 _CURRENT = None
+# Set by build_claims_report: the result root ("claims" for v1, e.g. "claims_v2"), and the experiments that root
+# does not re-run, whose results come from "claims" (they do not depend on the method version).
+_ROOT, _FALLBACK = "claims", ()
 
 
 def _load(run_dir: Path, rel: str, name: str = "result.json"):
+    if rel.startswith("claims/") and _ROOT != "claims":
+        own = _ROOT + rel[len("claims"):]
+        if not (rel.split("/")[1] in _FALLBACK and not _done(run_dir / own)):
+            rel = own
     d = run_dir / rel
-    if _CURRENT is not None and rel.startswith("claims/") and _done(d) and not _CURRENT(rel):
+    if _CURRENT is not None and rel.startswith("claims") and _done(d) and not _CURRENT(rel):
         return None
     return load_json(d / name) if _done(d) and (d / name).exists() else None
 
@@ -489,15 +496,16 @@ def _md(rows: list[dict], cols: list[str]) -> str:
 
 
 def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
-    global _CURRENT
+    global _CURRENT, _ROOT, _FALLBACK
     run_dir = Path(run_dir)
-    _CURRENT = current
+    root = str(cfg.claims.get("root") or "claims")
+    _CURRENT, _ROOT, _FALLBACK = current, root, tuple(cfg.claims.get("fallback") or ())
     try:
         D = collect(run_dir, cfg)
     finally:
-        _CURRENT = None
+        _CURRENT, _ROOT, _FALLBACK = None, "claims", ()
     rows = verdicts(D, cfg)
-    out = run_dir / "claims" / "report"
+    out = run_dir / root / "report"
     out.mkdir(parents=True, exist_ok=True)
     save_json(out / "claims.json", rows)
 
@@ -522,7 +530,12 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
                             "HAGD circuit φ": _f(r["phi_c1"]),
                             "Mean φ over budgets (HAGD / AP / probe / random)": " / ".join(_f(r["auc"][x]) for x in
                                                                                         ("hagd", "attribution_patching", "sparse_probing", "random"))})
-    md = ["# HAGD claims experiments\n",
+    v2 = root != "claims"
+    fallback = ", ".join(cfg.claims.get("fallback") or ()) or "none"
+    md = [f"# HAGD claims experiments{' - HAGD v2 (learned-gate pruning)' if v2 else ''}\n",
+          *([f"Results under `{root}/`: circuits are minimised with learned hard-concrete gates over HAGD's ranked "
+             f"candidates (`hagd.masks`) instead of Eq. 9. Taken unchanged from the v1 run: {fallback}. "
+             "The verdict rules are identical to v1.\n"] if v2 else []),
           "Each row is one claim of arXiv:2601.12879. *Main run* is the replication; *Claims run* is the targeted "
           "experiments of `hagd.claims` (paper definitions kept, compute-driven limits lifted). Verdicts come from the rule "
           "shown, applied mechanically to the held-out results.\n",

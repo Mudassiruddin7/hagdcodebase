@@ -128,6 +128,32 @@ hagd claims --profile molab --experiments c1 c3
 hagd claims --profile molab --report-only       # rebuild the verdict table
 ```
 
+### HAGD v2: learned-gate pruning
+
+`hagd claims --v2` (notebook: `notebooks/hagd_claims_v2.py`) re-runs every experiment that extracts a
+circuit with one change to the method. After HAGD's hierarchical, GNN-guided search (Eq. 2 size search),
+the ranked prefix is minimised with **learned hard-concrete gates** (`src/hagd/masks.py`) instead of
+Eq. 9's one-feature-at-a-time pruning:
+
+- one stochastic gate per candidate feature (the top 2× prefix of HAGD's ranking, initialised in rank
+  order), trained through the frozen model to keep its output distribution (KL to the full model) while
+  an expected-size penalty walks the circuit down a geometric size schedule
+  (Louizos et al. 2018; edge pruning, Bhaskar et al. 2024; multi-granular node pruning, Haider et al. 2026;
+  "attribute, then prune", Gu et al. 2025);
+- several runs on bootstrap resamples combined by selection frequency (stability selection; MIB shared
+  task, Nikankin et al. 2025);
+- trained on a separate **train** split, the circuit is the smallest size whose **validation** score
+  reaches θ, and every number is reported on the **test** split.
+
+Results go to `claims_v2/`; c10, c5, c6 and c8 do not depend on the pruning and are taken from the v1
+run. The verdict rules are the same code as v1. Settings: `masks:` in the config (per model in
+`configs/molab.yaml`).
+
+```bash
+hagd claims --profile molab --v2                # HAGD v2, resumable
+hagd claims --profile molab --v2 --report-only  # v2 verdict table -> claims_v2/report/README.md
+```
+
 ## Choices the paper leaves open
 
 The paper does not specify the points below. Each is a config option; the default is what the
