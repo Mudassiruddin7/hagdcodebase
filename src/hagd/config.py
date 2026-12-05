@@ -366,7 +366,7 @@ DEFAULTS: dict[str, Any] = {
         # C15: canonical ACDC (Conmy et al. 2023: edge-level over heads / MLPs, corrupted-input patching, KL)
         "acdc_canonical_models": ["gpt2-small"],
         "acdc_canonical_tasks": ["ioi", "mod_arith"],
-        "acdc_canonical_taus": [0.003, 0.01, 0.03, 0.1],
+        "acdc_canonical_taus": [0.0001, 0.0003, 0.001, 0.003, 0.01, 0.03, 0.1],  # small tau = more edges kept
         "acdc_canonical_n": 64,
         "acdc_canonical_n_test": 256,
         "acdc_canonical_batch": 64,

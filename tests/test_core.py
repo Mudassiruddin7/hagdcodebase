@@ -914,3 +914,47 @@ def test_canonical_acdc_extremes_and_pairs(lm, cfg):
     drop_all, info_none = acdc(net, data, 1e9)  # everything goes
     assert info_none["edges"] == 0 and info_none["n_nodes"] == 0
     assert data.accuracy(net, keep_all) == pytest.approx(data.full_accuracy())
+
+
+def test_mask_prune_with_gradient_checkpointing(cfg):
+    """Gate training with gradient checkpointing on a Llama-architecture model with its task adapter on (as Llama-70B
+    on modular arithmetic): the blocks are recomputed during backward and must see the same adapter state and hooks.
+    The first v2 run switched the adapter off before backward: '35 vs 21 tensors saved' (7 LoRA maps x 2)."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from conftest import _CharTokenizer
+    from hagd.config import Cfg, deep_merge
+    from hagd.extract import TaskData, make_criterion, make_evaluator
+    from hagd.masks import mask_prune
+    from hagd.models import LM, transcoder_layers
+    from hagd.search import FlatRanking
+    from hagd.transcoder import CrossLayerTranscoder
+
+    torch.manual_seed(0)
+    model = LlamaForCausalLM(LlamaConfig(hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=4,
+                                         num_key_value_heads=4, vocab_size=128, max_position_embeddings=96,
+                                         bos_token_id=1, eos_token_id=2))
+    llm = LM(model, _CharTokenizer(), key="tiny-llama")
+    tcl = CrossLayerTranscoder(transcoder_layers(llm.n_layers, 2), llm.d_model, expansion=4, k=8, pred_rank=16)
+    ids = torch.randint(3, 120, (16, 24))
+    ids[:, 0] = 1
+    tcl.fit_normalization([h.reshape(-1, llm.d_model) for h in llm.hidden_states(ids, None, tcl.layers)])
+    tcl.eval()
+    tcl.requires_grad_(False)
+    from hagd.adapt import attach_lora
+
+    attach_lora(llm, 4, 4.0)
+    task, batches = _batches(llm, cfg, n=16)
+    _, val = _batches(llm, cfg, split="val", n=8)
+    _, train = _batches(llm, cfg, split="train", n=8)
+    fm = FeatureModel(llm, tcl, adapter_on=True)
+    g, na = build_graph(fm, batches, cfg.attribution, "tiny-llama", "mod_arith")
+    data = TaskData(task, batches, val, val, train=train)
+    data.ensure_refs(fm)
+    c = Cfg.wrap(deep_merge(cfg.to_dict(), {"masks": {"steps_per_stage": 2, "bootstrap": 1, "min_candidates": 8, "t_min": 4,
+                                                       "gradient_checkpointing": True}}))
+    evaluate = make_evaluator(fm, na.stats, g, val, c.validation)
+    crit = make_criterion(data, evaluate, c)
+    order = np.asarray(FlatRanking(g.node_attr_abs).take(g.n), dtype=np.int64)
+    nodes, info = mask_prune(fm, g, na.stats, order, min(g.n, 6), train, evaluate, crit, -1e9, c.masks, c.validation, 0)
+    assert len(nodes) > 0 and not llm.model.training

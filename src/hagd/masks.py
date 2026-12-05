@@ -128,9 +128,11 @@ class _Trainer:
                     ref = self._ref(bi, j, part).to(dev)
                     w = g.weights(u)  # same noise for every chunk: one sample per step
                     iv = SoftIntervention(self.fm, self.stats, self.idx, [w[p] for p in self.pos], self.err, self.abl)
-                    dist = score_batch(self.fm.forward(part, iv), part)["dist"].float()
-                    kl = (ref.exp() * (ref - dist)).sum(-1).clamp_min(0).mean() * (part.n_examples / b.n_examples)
-                    kl.backward()
+                    # forward and backward inside the hooks: gradient checkpointing re-runs the blocks during backward
+                    with self.fm.active(part, iv):
+                        dist = score_batch(self.fm.lm.logits(part.input_ids, part.attention_mask), part)["dist"].float()
+                        kl = (ref.exp() * (ref - dist)).sum(-1).clamp_min(0).mean() * (part.n_examples / b.n_examples)
+                        kl.backward()
                     total += float(kl.detach())
                 penalty = self.rho * ((g.expected_size() - float(target)) / self.n) ** 2
                 penalty.backward()
