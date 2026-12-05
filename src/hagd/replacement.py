@@ -22,6 +22,7 @@ average, ``zero`` drops it.  BOS and padding positions are never modified.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import numpy as np
@@ -139,14 +140,27 @@ class FeatureModel:
         return batch.sites(self.positions)
 
     # ------------------------------------------------------------------ forward
-    def forward(self, batch: TaskBatch, iv: "Intervention | SoftIntervention | None" = None) -> torch.Tensor:
+    def _fns(self, batch: TaskBatch, iv) -> dict:
         fns = {}
         if iv is not None:
             tm = self.sites(batch)
             for li, layer in enumerate(self.layers):
                 fns[layer] = (lambda h, li=li: iv.apply(h, li, tm))
+        return fns
+
+    def forward(self, batch: TaskBatch, iv: "Intervention | SoftIntervention | None" = None) -> torch.Tensor:
         with self.lm.adapter_on(self.adapter_on):
-            return self.lm.run(batch.input_ids, batch.attention_mask, fns)
+            return self.lm.run(batch.input_ids, batch.attention_mask, self._fns(batch, iv))
+
+    @contextmanager
+    def active(self, batch: TaskBatch, iv: "Intervention | SoftIntervention | None"):
+        """The intervention hooks and the adapter state, installed for a whole forward *and backward* pass.
+
+        With gradient checkpointing the blocks are re-run during backward; they must see the same hooks (and
+        adapter state) as in the forward pass, or the recomputation differs from it.
+        """
+        with self.lm.adapter_on(self.adapter_on), self.lm.hooks(self._fns(batch, iv)):
+            yield
 
     @torch.no_grad()
     def features(self, batch: TaskBatch) -> list[torch.Tensor]:
