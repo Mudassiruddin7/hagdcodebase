@@ -67,12 +67,17 @@ def main(argv: list[str] | None = None) -> int:
             p.add_argument("--report-only", action="store_true", help="only rebuild the claims report from stored results")
             p.add_argument("--v2", action="store_true",
                            help="HAGD v2: learned-gate pruning, results under claims_v2/ (config block claims_v2)")
+            p.add_argument("--v3", action="store_true",
+                           help="v3 claim tests on top of v2 (claims_v3 block: c16 size frontier, mean-ablation ACDC)")
     args = ap.parse_args(argv)
     cfg = load_config(args.profile, _overrides(args))
-    if args.cmd == "claims" and args.v2:  # the claims_v2 block on top (command-line --set values still win)
+    if args.cmd == "claims" and (args.v2 or args.v3):  # the claims_v2 / v3 block on top (--set values still win)
         from .config import Cfg, deep_merge
 
-        cfg = Cfg.wrap(deep_merge(deep_merge(cfg.to_dict(), cfg.claims_v2.to_dict()), _overrides(args)))
+        block = cfg.claims_v2.to_dict()
+        if args.v3:
+            block = deep_merge(block, cfg.claims_v3.to_dict())
+        cfg = Cfg.wrap(deep_merge(deep_merge(cfg.to_dict(), block), _overrides(args)))
     if args.cmd in ("run", "claims") and args.models:
         cfg["models"] = [m for m in cfg.models if m in args.models] or list(args.models)
     if args.cmd == "claims":

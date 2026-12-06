@@ -201,13 +201,20 @@ def pair_batches(lm, pairs: list[tuple[Example, Example]], kind: str, batch_size
 class _Batches:
     """Clean / corrupted batches with the cached corrupted sender outputs and clean reference distributions."""
 
-    def __init__(self, net: EdgeGPT2, pairs: list[tuple[TaskBatch, TaskBatch]]) -> None:
+    def __init__(self, net: EdgeGPT2, pairs: list[tuple[TaskBatch, TaskBatch]], ablation: str = "resample") -> None:
+        """``ablation``: "resample" - removed edges carry the sender's output on the paired corrupted input;
+        "mean" - its mean output over the batch at the same position (mean ablation)."""
+        assert ablation in ("resample", "mean")
         dev = net.lm.device
         self.items = []
         with torch.no_grad():
             for clean, corrupt in pairs:
                 clean, corrupt = clean.to(dev), corrupt.to(dev)
-                _, outs = net.run(corrupt.input_ids, keep_outputs=True)
+                if ablation == "mean":
+                    _, outs = net.run(clean.input_ids, keep_outputs=True)
+                    outs = outs.mean(1, keepdim=True).expand_as(outs).contiguous()
+                else:
+                    _, outs = net.run(corrupt.input_ids, keep_outputs=True)
                 ref = score_batch(net.run(clean.input_ids), clean)
                 self.items.append((clean, outs, ref["dist"], ref["correct"].float().mean().item(), clean.n_examples))
 

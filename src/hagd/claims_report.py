@@ -37,13 +37,15 @@ def _done(d: Path) -> bool:
 _CURRENT = None
 # Set by build_claims_report: the result root ("claims" for v1, e.g. "claims_v2"), and the experiments that root
 # does not re-run, whose results come from "claims" (they do not depend on the method version).
-_ROOT, _FALLBACK = "claims", ()
+_ROOT, _FALLBACK, _FALLBACK_ROOT = "claims", (), "claims"
 
 
 def _load(run_dir: Path, rel: str, name: str = "result.json"):
     if rel.startswith("claims/") and _ROOT != "claims":
         own = _ROOT + rel[len("claims"):]
-        if not (rel.split("/")[1] in _FALLBACK and not _done(run_dir / own)):
+        if rel.split("/")[1] in _FALLBACK and not _done(run_dir / own):
+            rel = _FALLBACK_ROOT + rel[len("claims"):]
+        else:
             rel = own
     d = run_dir / rel
     if _CURRENT is not None and rel.startswith("claims") and _done(d) and not _CURRENT(rel):
@@ -179,9 +181,11 @@ def collect(run_dir: Path, cfg) -> dict:
         for task in _tasks(cfg, key):
             D["c14"][(key, task)] = _load(run_dir, f"claims/c14/{key}/{task}")
     for key in (cfg.claims.get("acdc_canonical_models") or []):
-        for task in (cfg.claims.get("acdc_canonical_tasks") or []):
-            rs = [_load(run_dir, f"claims/c15/{key}/{task}/tau{tau}") for tau in (cfg.claims.get("acdc_canonical_taus") or [])]
+        for task in ("ioi", "mod_arith"):
+            rs = [_load(run_dir, f"claims/c15/{key}/{task}/{name}") for tau in (cfg.claims.get("acdc_canonical_taus") or [])
+                  for name in (f"tau{tau}", f"mean_tau{tau}")]
             D["c15"][(key, task)] = [r for r in rs if r and r.get("status") == "ok"]
+    D["c16"] = {k: _load(run_dir, f"claims/c16/{k}/mod_arith") for k in _models(cfg)}
     for key in (cfg.claims.get("s2s_models") or []):
         D["c13_tc"][key] = _load(run_dir, f"claims/c13/{key}/transcoder", "eval.json")
         for task in (cfg.claims.get("s2s_tasks") or []):
@@ -241,10 +245,25 @@ def verdicts(D: dict, cfg) -> list[dict]:
         _rng(ph, pct=True) + (f"; mean {100 * np.mean(ph):.0f}%" if ph else ""),
         PEND if not ph else (OK if min(ph) >= 0.82 else NO), "✅ if every model's held-out φ ≥ 0.82")
 
-    # 4 -- circuit size 49-347
-    sizes = [r["metrics"]["nodes"] for r in c1_mod.values()]
+    # 4 -- circuit size 49-347.  With c16 (v3): the best circuit within 347 nodes per model, chosen on validation,
+    # judged on test - the claim as stated (49-347 nodes at 82-97% preservation).
+    c16 = {k: r for k, r in D.get("c16", {}).items() if r and r.get("status") == "ok"}
+    if c16 and len(c16) == len(c1_mod):
+        ok16 = {k: r.get("chosen") and r["chosen"]["test_phi"] >= 0.82 and r["chosen"]["test_phi_cc"] >= 0.82
+                and r["empty_phi_cc"] < 0.82 for k, r in c16.items()}
+        v = OK if all(ok16.values()) else (PART if any(ok16.values()) else NO)
+        ours = "; ".join(f"{k}: {r['chosen']['size']} nodes, φ {r['chosen']['test_phi']:.2f}" if r.get("chosen")
+                         else f"{k}: none ≤ 347" for k, r in c16.items())
+        add(4, "Mod. arithmetic circuit size", "49–347 nodes", "367–3,708", ours, v,
+            "v3: ✅ if every model's best circuit with ≤ 347 nodes (chosen on validation) has test φ ≥ 0.82 (raw and above "
+            "chance, empty circuit below); ⚠️ if some")
+        sizes = []
+    else:
+        sizes = [r["metrics"]["nodes"] for r in c1_mod.values()]
     working = [r["metrics"]["nodes"] for r in c1_mod.values() if _meets(r, 0.82)]
-    if sizes:
+    if c16 and len(c16) == len(c1_mod):
+        pass
+    elif sizes:
         if len(working) == len(sizes):
             v = OK if max(sizes) <= 347 else (PART if np.median(sizes) <= 347 else NO)
         else:  # a small circuit that does not preserve the behaviour does not count
@@ -519,14 +538,15 @@ def _md(rows: list[dict], cols: list[str]) -> str:
 
 
 def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
-    global _CURRENT, _ROOT, _FALLBACK
+    global _CURRENT, _ROOT, _FALLBACK, _FALLBACK_ROOT
     run_dir = Path(run_dir)
     root = str(cfg.claims.get("root") or "claims")
     _CURRENT, _ROOT, _FALLBACK = current, root, tuple(cfg.claims.get("fallback") or ())
+    _FALLBACK_ROOT = str(cfg.claims.get("fallback_root") or "claims")
     try:
         D = collect(run_dir, cfg)
     finally:
-        _CURRENT, _ROOT, _FALLBACK = None, "claims", ()
+        _CURRENT, _ROOT, _FALLBACK, _FALLBACK_ROOT = None, "claims", (), "claims"
     rows = verdicts(D, cfg)
     out = run_dir / root / "report"
     out.mkdir(parents=True, exist_ok=True)
@@ -573,7 +593,7 @@ def build_claims_report(run_dir: Path, cfg, current=None) -> Path:
     c15_rows = []
     for (k, t), rs in D.get("c15", {}).items():
         for r in rs:
-            c15_rows.append({"Model": k, "Task": t, "τ": r["tau"], "Edges kept / total": f"{r['edges']} / {r['edges_total']}",
+            c15_rows.append({"Model": k, "Task": t, "Ablation": r.get("ablation", "resample"), "τ": r["tau"], "Edges kept / total": f"{r['edges']} / {r['edges_total']}",
                              "Nodes": r["n_nodes"], "Test φ": _f(r["phi"]), "Test KL": f"{r['test_kl']:.3f}",
                              "Full / empty acc.": f"{_f(r['full_acc'])} / {_f(r['empty_acc'])}",
                              "IOI heads found (of 26)": (f"{len(r['ioi_heads_found'])} ({', '.join(r['ioi_heads_found'])})"

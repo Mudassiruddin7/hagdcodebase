@@ -147,7 +147,7 @@ class _Trainer:
 
 
 def mask_prune(fm: FeatureModel, graph, stats: FeatureStats, order: np.ndarray, prefix_len: int, batches: list[TaskBatch],
-               evaluate, crit, theta: float, mcfg, vcfg, seed: int = 0) -> tuple[np.ndarray, dict]:
+               evaluate, crit, theta: float, mcfg, vcfg, seed: int = 0, keep_stages: bool = False) -> tuple[np.ndarray, dict]:
     """Smallest gate-selected circuit whose validation score reaches ``theta`` (see the module docstring).
 
     ``order`` is HAGD's ranking of the graph's vertices and ``prefix_len`` the size of the ranked prefix the
@@ -211,6 +211,8 @@ def mask_prune(fm: FeatureModel, graph, stats: FeatureStats, order: np.ndarray, 
             "sizes": sizes, "trace": trace, "source": source, "bootstrap": len(tr.gates), "steps_per_stage": steps,
             "train_batches": len(batches), "train_examples": int(sum(b.n_examples for b in batches)), "chunks": tr.parts,
             "out_of_time": out_of_time, "seconds": time.time() - t0, "final_train_kl": kl, "importance": importance}
+    if keep_stages:  # the circuit of every schedule size (not JSON: callers pop it)
+        info["stage_nodes"] = stage_nodes
     log.info("gates %s/%s: %d candidates -> %d nodes (%s), validation score %s, %d stages, %.0fs", graph.model, graph.task,
              n_c, len(nodes), source, f"{float(crit(evaluate(nodes))):.3f}", len(trace), info["seconds"])
     return nodes, info

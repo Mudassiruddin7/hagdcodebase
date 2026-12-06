@@ -371,6 +371,9 @@ DEFAULTS: dict[str, Any] = {
         "acdc_canonical_n_test": 256,
         "acdc_canonical_batch": 64,
         "acdc_canonical_minutes": 60,
+        "acdc_canonical_ablations": ["resample"],  # resample (paired corrupted input) | mean (batch-mean output)
+        # C16: claim 4's size range - the best circuit within this many nodes, chosen on validation (v3)
+        "size_budget": 347,
         # C13: S2S transcoders (method extension, not a paper claim)
         "s2s_models": ["gpt2-small", "pythia-1.4b"],
         "s2s_tasks": ["mod_arith", "factual_qa"],
@@ -383,7 +386,21 @@ DEFAULTS: dict[str, Any] = {
         # under this root and the report takes them from "claims" (they do not depend on the method version)
         "root": "claims",
         "fallback": [],
+        "fallback_root": "claims",  # where `fallback` experiments are read from
         "pruner": None,  # None = validation.pruner
+    },
+    # `hagd claims --v3`: the remaining claim tests on top of v2 - c16 (claim 4 at the paper's size range) and canonical
+    # ACDC with mean ablation (claim 13); every other result is v2's
+    "claims_v3": {
+        "claims": {
+            "root": "claims_v3",
+            "pruner": "gates",
+            "experiments": ["c16", "c15"],
+            "acdc_canonical_tasks": ["mod_arith"],
+            "acdc_canonical_ablations": ["mean"],
+            "fallback_root": "claims_v2",
+            "fallback": ["c10", "c1", "c3", "c4", "c5", "c6", "c7", "c8", "c9", "c11", "c12", "c13", "c14"],
+        },
     },
     # `hagd claims --v2`: HAGD v2 (gate pruning), its own result root, v1 results untouched
     "claims_v2": {

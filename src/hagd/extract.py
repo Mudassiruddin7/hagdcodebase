@@ -125,6 +125,17 @@ def finalize_circuit(fm: FeatureModel, graph: AttributionGraph, stats: FeatureSt
     }
 
 
+def hagd_ranking(graph: AttributionGraph, gnn: CircuitGNN | None, cfg, seed: int = 0):
+    """HAGD's full-method ranking of the graph's vertices (hierarchy + GNN-guided traversal)."""
+    hc = cfg.hierarchy
+    hier = build_hierarchy(graph.n, graph.edge_src, graph.edge_dst, graph.edge_w, branching=int(hc.branching),
+                           embed_dim=int(hc.embed_dim), max_cluster_factor=int(hc.max_cluster_factor), seed=seed,
+                           order_hint=graph.node_layer)
+    sample = make_sample(graph, hier)
+    scores = gnn.score(sample) if gnn is not None else heuristic_scores(sample)
+    return Traversal(hier, scores, float(cfg.search.gamma))
+
+
 def extract_circuit(fm: FeatureModel, graph: AttributionGraph, stats: FeatureStats, data: TaskData,
                     gnn: CircuitGNN | None, cfg, variant: str = "full", seed: int = 0) -> dict:
     """Run HAGD (or one of its Table V ablations) and return the scored circuit."""

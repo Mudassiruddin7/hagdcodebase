@@ -42,6 +42,7 @@ from .config import MODEL_REGISTRY, Cfg, deep_merge, for_model
 from .data.tasks import get_task, task_batches
 from .extract import TaskData, extract_circuit, make_evaluator
 from .hub import content_id
+from .masks import mask_prune
 from .fourier import fourier_analysis
 from .gnn import CircuitGNN, heuristic_scores, leaf_auc, make_sample, train_gnn
 from .hierarchy import build_hierarchy
@@ -55,11 +56,11 @@ from .transfer import transfer_coefficient
 from .utils import free_memory, is_oom, load_json, log, peak_memory_gb, reset_peak_memory, save_json
 
 AT_CHANCE = 0.1  # same rule as the pipeline: accuracy below chance + 10% of the remaining range
-EXPERIMENTS = ("c10", "c1", "c3", "c14", "c15", "c5", "c6", "c9", "c11", "c12", "c13", "c4", "c7", "c8")
+EXPERIMENTS = ("c10", "c1", "c3", "c14", "c15", "c16", "c5", "c6", "c9", "c11", "c12", "c13", "c4", "c7", "c8")
 TASK_ORDER = ["mod_arith", "factual_qa", "winogrande", "hellaswag", "sorting", "parity"]
 # Results that depend on a model's stored task adapter: experiment -> position of the model key in the stage path.
 # (c9 / c11 / c12 train their own adapter from a fresh LoRA; c4/gnn, c7 and c10 use no model's adapter directly.)
-STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2, "c13": 2, "c14": 2, "c15": 2}
+STAMPED = {"c1": 2, "c3": 3, "c5": 2, "c6": 2, "c8": 2, "c13": 2, "c14": 2, "c15": 2, "c16": 2}
 # Model-level prerequisites the claims run takes from the main replication unchanged (never retrained).
 PINNED_STAGES = ("adapter", "transcoder", "transcoder_nocross")
 
@@ -73,6 +74,11 @@ def stamp_model(rel: str, ablation_model: str | None = None) -> str | None:
         return ablation_model
     i = STAMPED.get(parts[1])
     return parts[i] if i is not None and len(parts) > i else None
+
+
+def c15_name(ablation: str, tau) -> str:
+    """Stage name of one canonical-ACDC run ("resample" keeps the v2 names)."""
+    return f"tau{tau}" if ablation == "resample" else f"{ablation}_tau{tau}"
 
 
 def file_stamp(path: Path | None) -> str | None:
@@ -551,13 +557,71 @@ class Claims:
 
         self.guard(rel, body)
 
+    # ================================================================ c16: size-budgeted circuits (claim 4)
+    def c16(self, ctx: ModelContext) -> None:
+        """The size / preservation frontier of HAGD v2 on modular arithmetic, and the best circuit within the paper's
+        size range (<= claims.size_budget nodes), chosen on the validation split and scored on the test split.
+
+        Same graph, ranking, candidates and gate training as c1; the gates are trained down the whole size schedule
+        (no stop at theta) so every size has a circuit.
+        """
+        from .extract import hagd_ranking, make_criterion
+
+        task = "mod_arith"
+        rel = f"{self.root}/c16/{ctx.key}/{task}"
+        if self.done(rel) or not record_above_chance(self.orig(ctx.key, task)):
+            return
+
+        def body():
+            c = self.c(ctx.key)
+            budget = int(c.size_budget)
+            cfg = self.circuit_cfg(ctx.key, task=task)
+            graph, stats = self.pipe.graph(ctx, task)
+            data = self.data(ctx, task)
+            fm = ctx.fm(task)
+            data.ensure_refs(fm)
+            ranking = hagd_ranking(graph, self.gnn(ctx.key), cfg, self.seed)
+            val_eval = make_evaluator(fm, stats, graph, data.val, cfg.validation)
+            crit = make_criterion(data, val_eval, cfg)
+            from .search import select_size
+
+            prefix, _, _ = select_size(ranking, val_eval, crit, float(cfg.search.theta), int(cfg.search.min_nodes),
+                                       int(cfg.search.max_nodes), float(cfg.search.growth), graph.n)
+            order = np.asarray(ranking.take(graph.n), dtype=np.int64)
+            _, info = mask_prune(fm, graph, stats, order, len(prefix), data.train or data.discover, val_eval, crit, -1e9,
+                                 cfg.masks, cfg.validation, self.seed, keep_stages=True)
+            stage_nodes = info.pop("stage_nodes")
+            test_eval = make_evaluator(fm, stats, graph, data.test, cfg.validation)
+            full, chance = float(data.full_test["acc"]), float(data.task.chance)
+            phi = lambda acc: acc / full if full > 0 else 0.0  # noqa: E731
+            phi_cc = lambda acc: (acc - chance) / (full - chance) if full - chance > 1e-9 else 0.0  # noqa: E731
+            frontier = []
+            for st, nodes in zip(info["trace"], stage_nodes):
+                acc = test_eval(nodes)["acc"]
+                frontier.append({"size": st["size"], "val_score": st["score"], "test_phi": phi(acc), "test_phi_cc": phi_cc(acc)})
+            within = [(f, n) for f, n in zip(frontier, stage_nodes) if f["size"] <= budget]
+            empty_acc = test_eval(np.zeros(0, dtype=np.int64))["acc"]
+            res = {"status": "ok", "model": ctx.key, "task": task, "budget": budget, "frontier": frontier,
+                   "prefix_nodes": int(len(prefix)), "empty_phi": phi(empty_acc), "empty_phi_cc": phi_cc(empty_acc), "chance": chance}
+            if within:  # chosen on the validation split: best score, then the smaller circuit
+                best, nodes = max(within, key=lambda fn: (fn[0]["val_score"], -fn[0]["size"]))
+                res.update({"chosen": best, "nodes": [int(v) for v in nodes]})
+            log.info("c16 %s/%s: within %d nodes -> %s", ctx.key, task, budget,
+                     f"{res['chosen']['size']} nodes, test phi {res['chosen']['test_phi']:.3f} (val {res['chosen']['val_score']:.3f})"
+                     if within else "no schedule size within the budget")
+            self.save(rel, res, {"status": "ok", "size": res.get("chosen", {}).get("size"),
+                                 "test_phi": res.get("chosen", {}).get("test_phi")})
+
+        self.guard(rel, body)
+
     # ================================================================ c15: canonical ACDC (edge-level, heads / MLPs)
     def c15(self, ctx: ModelContext, task: str) -> None:
         """ACDC as published (Conmy et al. 2023) on GPT-2: one stage per threshold tau."""
         from .baselines.acdc_canonical import IOI_HEADS, EdgeGPT2, _Batches, acdc, ioi_abc_pairs, pair_batches, resample_pairs
 
         c = self.c(ctx.key)
-        rels = {float(tau): f"{self.root}/c15/{ctx.key}/{task}/tau{tau}" for tau in c.acdc_canonical_taus}
+        rels = {(abl, float(tau)): f"{self.root}/c15/{ctx.key}/{task}/{c15_name(abl, tau)}"
+                for abl in (c.get("acdc_canonical_ablations") or ["resample"]) for tau in c.acdc_canonical_taus}
         if all(self.done(r) for r in rels.values()):
             return
         t = ctx.tasks[task] if task in ctx.tasks else get_task(task, ctx.cfg.data)
@@ -568,15 +632,17 @@ class Claims:
             net = EdgeGPT2(ctx.lm)
             search_pairs = pairs_of(ctx.lm, t.make("discover", int(c.acdc_canonical_n), self.seed), self.seed)
             test_pairs = pairs_of(ctx.lm, t.make("test", int(c.acdc_canonical_n_test), self.seed), self.seed + 1)
-            search = _Batches(net, pair_batches(ctx.lm, search_pairs, t.kind, bs, ml))
-            test = _Batches(net, pair_batches(ctx.lm, test_pairs, t.kind, bs, ml))
-            full = test.full_accuracy()
-            empty = test.accuracy(net, [torch.zeros_like(m) for m in net.full_mask()])
-            for tau, rel in rels.items():
+            data_by = {}
+            for (abl, tau), rel in rels.items():
                 if self.done(rel):
                     continue
+                if abl not in data_by:
+                    test_b = _Batches(net, pair_batches(ctx.lm, test_pairs, t.kind, bs, ml), abl)
+                    data_by[abl] = (_Batches(net, pair_batches(ctx.lm, search_pairs, t.kind, bs, ml), abl), test_b,
+                                    test_b.full_accuracy(), test_b.accuracy(net, [torch.zeros_like(m) for m in net.full_mask()]))
+                search, test, full, empty = data_by[abl]
 
-                def body(tau=tau, rel=rel):
+                def body(tau=tau, rel=rel, abl=abl, search=search, test=test, full=full, empty=empty):
                     mask, info = acdc(net, search, tau, float(c.acdc_canonical_minutes))
                     acc = test.accuracy(net, mask)
                     chance = float(t.chance)
@@ -584,7 +650,8 @@ class Claims:
                                  "empty_acc": empty, "test_acc": acc, "phi": acc / full if full > 0 else 0.0,
                                  "phi_cc": (acc - chance) / (full - chance) if full - chance > 1e-9 else 0.0,
                                  "test_kl": test.kl(net, mask), "pairs_search": len(search_pairs), "pairs_test": len(test_pairs),
-                                 "corruption": "ABC names" if task == "ioi" else "resampled example of the same length",
+                                 "ablation": abl, "corruption": ("mean output over the batch" if abl == "mean" else
+                                                                 "ABC names" if task == "ioi" else "resampled example of the same length"),
                                  "kept_edges": {f"{net.sender_names()[s]}->{'/'.join(str(x) for x in net.receivers[r] if x is not None)}": 1
                                                 for r, m in enumerate(mask) for s in torch.nonzero(m).flatten().tolist()}})
                     if task == "ioi":
@@ -1009,7 +1076,10 @@ class Claims:
         if "c14" in exps:
             rels += [f"{self.root}/c14/{key}/{t}" for t in tasks]
         if "c15" in exps and key in (c.get("acdc_canonical_models") or []):
-            rels += [f"{self.root}/c15/{key}/{t}/tau{tau}" for t in c.acdc_canonical_tasks for tau in c.acdc_canonical_taus]
+            rels += [f"{self.root}/c15/{key}/{t}/{c15_name(a, tau)}" for t in c.acdc_canonical_tasks
+                     for a in (c.get("acdc_canonical_ablations") or ["resample"]) for tau in c.acdc_canonical_taus]
+        if "c16" in exps and "mod_arith" in tasks and record_above_chance(self.orig(key, "mod_arith")):
+            rels.append(f"{self.root}/c16/{key}/mod_arith")
         mod_ok = record_above_chance(self.orig(key, "mod_arith"))
         if "c5" in exps and mod_ok:
             rels.append(f"{self.root}/c5/{key}/probe")
@@ -1054,6 +1124,8 @@ class Claims:
                 if "c15" in exps and key in (c.get("acdc_canonical_models") or []):
                     for task in c.acdc_canonical_tasks:
                         self.c15(ctx, task)
+                if "c16" in exps and "mod_arith" in ctx.tasks:
+                    self.c16(ctx)
                 if "c5" in exps:
                     self.c5_probe(ctx)
                     if key in c.acdc_sweep_models:
