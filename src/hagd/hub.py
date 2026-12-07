@@ -1,7 +1,7 @@
 """Hugging Face Hub storage for run artifacts.
 
 Everything a run produces lives under ``runs/<run_name>/`` both locally and in the dataset
-repo, so a session that is lost (molab sandboxes are not persistent) resumes from the Hub.
+repo, so a session that is lost (cloud GPU sandboxes are not persistent) resumes from the Hub.
 A stage is finished when its directory contains ``DONE.json``.
 """
 

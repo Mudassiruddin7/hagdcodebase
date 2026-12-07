@@ -17,10 +17,10 @@
 #     "python-dotenv",
 # ]
 # ///
-"""HAGD on molab.
+"""HAGD replication notebook (marimo).
 
-Open on https://molab.marimo.io (new notebook -> paste this file's GitHub URL), attach the
-GPU from the notebook specs button, add an HF_TOKEN secret, then press "Start / resume".
+Run with marimo on a GPU machine (developed on one RTX PRO 6000 Blackwell, 96 GB): add an
+HF_TOKEN secret, then press "Start / resume".
 """
 
 import marimo
@@ -91,7 +91,7 @@ def _(mo):
             _code, _out = _sh(["git", "clone", "--depth", "1", REPO_URL, str(repo_dir)])
             setup_log.append(f"git clone ({_code}): {_out.strip()[-200:]}")
 
-    # Install ONLY what is missing. molab ships a matched torch / torchvision / transformers stack;
+    # Install ONLY what is missing. the GPU image ships a matched torch / torchvision / transformers stack;
     # letting pip "upgrade" any of them breaks transformers' lazy imports
     # ("Could not import module 'GPT2LMHeadModel'"). So: the package itself with --no-deps,
     # then each dependency only if it cannot be imported.
@@ -169,7 +169,7 @@ def _(mo):
     from hagd.config import CONFIG_DIR, MODEL_REGISTRY, load_config
     from hagd.pipeline import PHASES
 
-    profile = mo.ui.dropdown(sorted(p.stem for p in CONFIG_DIR.glob("*.yaml")), value="molab", label="Profile")
+    profile = mo.ui.dropdown(sorted(p.stem for p in CONFIG_DIR.glob("*.yaml")), value="rtx6000", label="Profile")
     mo.md(
         f"""
         ## Run configuration
@@ -177,7 +177,7 @@ def _(mo):
         {profile}
 
         `smoke` – minutes, checks that everything works · `laptop` – GPT-2 Small only ·
-        `molab` – eight models sized for one 96 GB GPU · `paper` – the paper's full protocol (multi-GPU, weeks)
+        `rtx6000` – nine models sized for one 96 GB GPU (RTX PRO 6000 Blackwell) · `paper` – the paper's full protocol (multi-GPU, weeks)
         """
     )
     return MODEL_REGISTRY, PHASES, load_config, profile

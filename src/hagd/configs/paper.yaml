@@ -3,7 +3,7 @@
 #
 # This does not fit on one 96 GB GPU for the larger models (e.g. Llama-70B needs ~140 GB for
 # the weights in 16-bit plus ~170 GB of transcoder parameters) and takes weeks of GPU time.
-# Use it on a multi-GPU machine, or use the `molab` profile for a single-GPU reduction.
+# Use it on a multi-GPU machine, or use the `rtx6000` profile for a single-GPU reduction.
 run_name: paper
 models: [gpt2-small, gpt2-medium, gpt2-large, pythia-1.4b, pythia-2.8b, pythia-6.9b, llama-7b, llama-13b, llama-70b]
 label_models: [pythia-70m, pythia-160m, gpt2-small]

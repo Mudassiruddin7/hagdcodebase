@@ -44,7 +44,9 @@ def _load(run_dir: Path, rel: str, name: str = "result.json"):
     if rel.startswith("claims/") and _ROOT != "claims":
         own = _ROOT + rel[len("claims"):]
         if rel.split("/")[1] in _FALLBACK and not _done(run_dir / own):
-            rel = _FALLBACK_ROOT + rel[len("claims"):]
+            # the fallback root, then v1: v2 itself took some experiments (c5, c6, c8, c10) from v1
+            rel = next((r + rel[len("claims"):] for r in (_FALLBACK_ROOT, "claims") if _done(run_dir / (r + rel[len("claims"):]))),
+                       _FALLBACK_ROOT + rel[len("claims"):])
         else:
             rel = own
     d = run_dir / rel

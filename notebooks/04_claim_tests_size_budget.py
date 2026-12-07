@@ -17,17 +17,17 @@
 #     "python-dotenv",
 # ]
 # ///
-"""HAGD claims experiments on molab.
+"""HAGD claim tests (marimo).
 
 Runs the experiments of hagd.claims - aimed at the paper's claims the main replication did not
-reproduce - on the results the main run already stored on the Hub. Open on https://molab.marimo.io
-(new notebook -> paste this file's GitHub URL), attach the GPU, add an HF_TOKEN secret.
+reproduce - on the results the main run already stored on the Hub. Run with marimo on a GPU
+machine (developed on one RTX PRO 6000 Blackwell, 96 GB) and add an HF_TOKEN secret.
 """
 
 import marimo
 
 __generated_with = "0.25.1"
-app = marimo.App(width="medium", app_title="HAGD v2 claims experiments")
+app = marimo.App(width="medium", app_title="HAGD v3 claim tests")
 
 
 @app.cell
@@ -41,7 +41,14 @@ def _():
 def _(mo):
     mo.md(
         """
-        # HAGD v2 claims experiments
+        # HAGD v3 claim tests
+
+        Two remaining claim tests on top of the finished v2 run: **c16** - claim 4 as stated (49-347 nodes at
+        82-97% preservation): the best HAGD v2 circuit within 347 nodes per model, chosen on validation, scored on
+        test; **c15 (mean ablation)** - canonical ACDC with ACDC's other standard ablation (claim 13). Every other
+        result is v2's (`claims_v2/`). Results go to `runs/<run>/claims_v3/`.
+
+        ---
 
         The claims experiments again, with **HAGD v2**: circuits are minimised with learned hard-concrete gates
         over HAGD's hierarchical, GNN-guided ranking (trained on a separate train split, chosen on validation,
@@ -92,7 +99,7 @@ def _(mo):
             _code, _out = _sh(["git", "clone", "--depth", "1", REPO_URL, str(repo_dir)])
             setup_log.append(f"git clone ({_code}): {_out.strip()[-200:]}")
 
-    # Install ONLY what is missing. molab ships a matched torch / torchvision / transformers stack;
+    # Install ONLY what is missing. the GPU image ships a matched torch / torchvision / transformers stack;
     # letting pip "upgrade" any of them breaks transformers' lazy imports
     # ("Could not import module 'GPT2LMHeadModel'"). So: the package itself with --no-deps,
     # then each dependency only if it cannot be imported.
@@ -170,14 +177,14 @@ def _(mo):
     from hagd.claims import EXPERIMENTS
     from hagd.config import CONFIG_DIR, MODEL_REGISTRY, load_config
 
-    profile = mo.ui.dropdown(sorted(p.stem for p in CONFIG_DIR.glob("*.yaml")), value="molab", label="Profile")
+    profile = mo.ui.dropdown(sorted(p.stem for p in CONFIG_DIR.glob("*.yaml")), value="rtx6000", label="Profile")
     mo.md(
         f"""
         ## Run configuration
 
         {profile}
 
-        Use the profile of the main run (`molab`): the experiments build on its stored results.
+        Use the profile of the main run (`rtx6000`): the experiments build on its stored results.
         """
     )
     return EXPERIMENTS, MODEL_REGISTRY, load_config, profile
@@ -187,7 +194,7 @@ def _(mo):
 def _(EXPERIMENTS, MODEL_REGISTRY, load_config, mo, profile):
     _cfg = load_config(profile.value)
     models = mo.ui.multiselect(list(MODEL_REGISTRY), value=list(_cfg.models), label="Models")
-    phases = mo.ui.multiselect(list(EXPERIMENTS), value=list(_cfg.claims_v2.claims.experiments), label="Experiments")
+    phases = mo.ui.multiselect(list(EXPERIMENTS), value=list(_cfg.claims_v3.claims.experiments), label="Experiments")
     run_name = mo.ui.text(value=_cfg.run_name, label="Run name (folder on the Hub)")
     repo_id = mo.ui.text(value=_cfg.hub.repo_id, label="HF dataset repo")
     extra = mo.ui.text(value="", label="Extra overrides, e.g. transcoder.num_tokens=5e6 search.seeds=3", full_width=True)
@@ -196,16 +203,16 @@ def _(EXPERIMENTS, MODEL_REGISTRY, load_config, mo, profile):
     auto = mo.ui.checkbox(value=True, label="Resume automatically when this notebook opens (only with a GPU attached)")
     mo.vstack([mo.hstack([models, phases]), mo.hstack([run_name, repo_id]), extra,
                mo.hstack([start, stop, auto], justify="start"),
-               mo.md("v2 re-runs: c1 circuits · c3 equal-budget baselines · c9 / c11 / c12 adapter circuits · "
-                     "c4 GNN + ablations · c7 transfer. Taken from v1: c10, c5, c6, c8 (see src/hagd/masks.py)")])
+               mo.md("v3: c16 size frontier (claim 4) · c15 canonical ACDC with mean ablation (claim 13). "
+                     "Everything else from v2.")])
     return auto, extra, models, phases, repo_id, run_name, start, stop
 
 
 @app.cell
 def _(Path, runs_root, run_name):
     run_dir = Path(runs_root) / run_name.value
-    pid_file = run_dir / "claims_v2.pid"
-    console_log = run_dir / "logs" / "claims_v2_console.log"
+    pid_file = run_dir / "claims_v3.pid"
+    console_log = run_dir / "logs" / "claims_v3_console.log"
 
     def running_pid() -> int | None:
         """PID of the background pipeline if it is still alive."""
@@ -261,7 +268,7 @@ def _(auto, auto_state, console_log, extra, has_gpu, mo, models, os, phases, pid
         _env["PYTHONPATH"] = str(repo_dir / "src") + os.pathsep + _env.get("PYTHONPATH", "")
         _env["PYTHONUNBUFFERED"] = "1"
         _env["TOKENIZERS_PARALLELISM"] = "false"
-        _cmd = [sys.executable, "-m", "hagd.cli", "claims", "--v2", "--profile", profile.value, "--run-name", run_name.value,
+        _cmd = [sys.executable, "-m", "hagd.cli", "claims", "--v3", "--profile", profile.value, "--run-name", run_name.value,
                 "--output-dir", str(runs_root), "--repo-id", repo_id.value]
         if models.value:
             _cmd += ["--models", *models.value]
@@ -310,7 +317,7 @@ def _(console_log, mo, refresh, run_dir, running_pid, subprocess):
     except (FileNotFoundError, subprocess.TimeoutExpired):
         _gpu = "n/a"
     _rows = []
-    for _p in sorted((run_dir / "claims_v2").rglob("DONE.json")):
+    for _p in sorted((run_dir / "claims_v3").rglob("DONE.json")):
         try:
             _meta = _json.loads(_p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -323,10 +330,10 @@ def _(console_log, mo, refresh, run_dir, running_pid, subprocess):
                       "nodes": _meta.get("nodes", ""), "edges": _meta.get("edges", ""),
                       "preservation": round(_meta["preservation"], 3) if isinstance(_meta.get("preservation"), float) else "",
                       "status": _meta.get("status", "")})
-    _errors = [str(_p.parent.relative_to(run_dir)).replace("\\", "/") for _p in (run_dir / "claims_v2").rglob("ERROR.json")
+    _errors = [str(_p.parent.relative_to(run_dir)).replace("\\", "/") for _p in (run_dir / "claims_v3").rglob("ERROR.json")
                if not (_p.parent / "DONE.json").exists()]
     _tail = ""
-    for _f in (run_dir / "logs" / "claims_v2.log", console_log):
+    for _f in (run_dir / "logs" / "claims_v3.log", console_log):
         if _f.exists():
             _tail = "\n".join(_f.read_text(encoding="utf-8", errors="replace").splitlines()[-25:])
             break
@@ -356,10 +363,10 @@ def _(mo, os, profile, rebuild, refresh, repo_dir, repo_id, run_dir, run_name, r
         if token_box.value:
             _env["HF_TOKEN"] = token_box.value
         _env["PYTHONPATH"] = str(repo_dir / "src") + os.pathsep + _env.get("PYTHONPATH", "")
-        subprocess.run([sys.executable, "-m", "hagd.cli", "claims", "--v2", "--report-only", "--profile", profile.value,
+        subprocess.run([sys.executable, "-m", "hagd.cli", "claims", "--v3", "--report-only", "--profile", profile.value,
                         "--run-name", run_name.value, "--output-dir", str(runs_root), "--repo-id", repo_id.value],
                        cwd=str(repo_dir), env=_env, capture_output=True, text=True, timeout=1800)
-    _report = run_dir / "claims_v2" / "report" / "README.md"
+    _report = run_dir / "claims_v3" / "report" / "README.md"
     if _report.exists():
         results_view = mo.md(_report.read_text(encoding="utf-8"))
     else:

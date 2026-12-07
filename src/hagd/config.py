@@ -243,7 +243,7 @@ DEFAULTS: dict[str, Any] = {
         "ablation": "mean",  # mean | zero
         # What happens inside M_C to the part of a hidden state the transcoder cannot reconstruct:
         #   clean - kept as computed, like the always-on "error nodes" of sparse feature circuits [10] (default)
-        #   mean  - replaced by its average (strict).  Measured on molab: with 15-30% unexplained variance per
+        #   mean  - replaced by its average (strict).  Measured on the RTX PRO 6000 run: with 15-30% unexplained variance per
         #           layer this destroys the behaviour even when *every* feature is kept, so theta is unreachable.
         #   zero  - dropped
         # Both the `clean` and `mean` preservation are always reported, with the empty-circuit baseline.
@@ -418,7 +418,7 @@ DEFAULTS: dict[str, Any] = {
 def load_config(profile: str | Path | None = None, overrides: dict | None = None) -> Cfg:
     """Load DEFAULTS <- profile YAML <- overrides.
 
-    ``profile`` is a profile name (``smoke``, ``laptop``, ``molab``, ``paper``) or a YAML path.
+    ``profile`` is a profile name (``smoke``, ``laptop``, ``rtx6000``, ``paper``) or a YAML path.
     """
     cfg = copy.deepcopy(DEFAULTS)
     if profile:

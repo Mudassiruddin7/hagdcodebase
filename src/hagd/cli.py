@@ -1,9 +1,9 @@
 """Command line entry point.
 
     hagd run --profile smoke                 # full pipeline for a profile
-    hagd run --profile molab --models gpt2-small gpt2-medium --phases circuits report
-    hagd report --profile molab              # rebuild tables / figures from stored results
-    hagd status --profile molab              # list finished stages
+    hagd run --profile rtx6000 --models gpt2-small gpt2-medium --phases circuits report
+    hagd report --profile rtx6000              # rebuild tables / figures from stored results
+    hagd status --profile rtx6000              # list finished stages
 """
 
 from __future__ import annotations

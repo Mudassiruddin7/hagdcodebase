@@ -87,7 +87,7 @@ class LM:
                 kwargs: dict = {"low_cpu_mem_usage": True}
                 if device.type == "cuda" and not quantization:
                     # stream the weights straight onto the GPU: the host may have less RAM than the model needs
-                    # (molab: 32 GB of RAM, Llama-13B is 26 GB in bfloat16)
+                    # (the RTX PRO 6000 machine: 32 GB of RAM, Llama-13B is 26 GB in bfloat16)
                     import importlib.util
 
                     if importlib.util.find_spec("accelerate") is not None:
@@ -129,7 +129,7 @@ class LM:
 
         Some mirrors ship only ``tokenizer.model`` (no ``tokenizer.json``); without the
         ``sentencepiece`` package transformers cannot read it ("Error parsing line ..." -
-        NousResearch/Llama-2-13b-hf on molab).  All Llama-2 sizes share one tokenizer.
+        NousResearch/Llama-2-13b-hf in our runs).  All Llama-2 sizes share one tokenizer.
         """
         from transformers import AutoTokenizer
 

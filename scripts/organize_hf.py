@@ -1,0 +1,67 @@
+"""Rename the results folder on the Hub (runs/<old> -> runs/rtx6000) and upload the dataset card.
+
+Large (LFS) files are copied on the server; small text files are re-uploaded with the old run name
+replaced.  Needs a write token:
+
+    HF_TOKEN=... python scripts/organize_hf.py --old <old run name>            # dry run
+    HF_TOKEN=... python scripts/organize_hf.py --old <old run name> --apply
+    HF_TOKEN=... python scripts/organize_hf.py --old <old run name> --apply --squash-history  # drop old commits
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+
+from huggingface_hub import CommitOperationAdd, CommitOperationCopy, CommitOperationDelete, HfApi, hf_hub_download
+
+REPO = "mudassiruddin/hagd"
+NEW = "rtx6000"
+CARD = Path(__file__).resolve().parents[1] / "docs" / "hf_dataset_card.md"
+
+
+def chunks(items: list, n: int):
+    for i in range(0, len(items), n):
+        yield items[i:i + n]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--old", required=True, help="current run folder name under runs/")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--squash-history", action="store_true")
+    args = ap.parse_args()
+    api = HfApi(token=os.environ.get("HF_TOKEN"))
+    old = args.old
+    src, dst = f"runs/{old}/", f"runs/{NEW}/"
+    files = [f for f in api.list_repo_tree(REPO, repo_type="dataset", path_in_repo=src.rstrip("/"), recursive=True)
+             if getattr(f, "blob_id", None) is not None]
+    lfs = [f.path for f in files if getattr(f, "lfs", None) is not None]
+    text = [f.path for f in files if getattr(f, "lfs", None) is None]
+    print(f"{len(files)} files under {src}: {len(lfs)} large (server-side copy), {len(text)} text (re-upload)")
+    if not args.apply:
+        print("dry run - add --apply to rename and upload the dataset card")
+        return
+    for part in chunks(lfs, 400):
+        api.create_commit(REPO, repo_type="dataset", commit_message=f"Move results to {dst}",
+                          operations=[CommitOperationCopy(p, dst + p[len(src):]) for p in part])
+    tmp = Path(".hf_rename")
+    for part in chunks(text, 400):
+        ops = []
+        for p in part:
+            local = Path(hf_hub_download(REPO, p, repo_type="dataset", local_dir=tmp, token=api.token))
+            data = local.read_bytes().replace(old.encode(), NEW.encode())
+            ops.append(CommitOperationAdd(path_in_repo=dst + p[len(src):], path_or_fileobj=data))
+        api.create_commit(REPO, repo_type="dataset", commit_message=f"Move results to {dst}", operations=ops)
+    api.create_commit(REPO, repo_type="dataset", commit_message=f"Remove {src}",
+                      operations=[CommitOperationDelete(path_in_repo=src, is_folder=True)])
+    api.upload_file(path_or_fileobj=str(CARD), path_in_repo="README.md", repo_id=REPO, repo_type="dataset",
+                    commit_message="Dataset card")
+    if args.squash_history:
+        api.super_squash_history(REPO, repo_type="dataset", commit_message="HAGD results")
+    print("done")
+
+
+if __name__ == "__main__":
+    main()

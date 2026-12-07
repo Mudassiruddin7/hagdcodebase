@@ -958,3 +958,22 @@ def test_mask_prune_with_gradient_checkpointing(cfg):
     order = np.asarray(FlatRanking(g.node_attr_abs).take(g.n), dtype=np.int64)
     nodes, info = mask_prune(fm, g, na.stats, order, min(g.n, 6), train, evaluate, crit, -1e9, c.masks, c.validation, 0)
     assert len(nodes) > 0 and not llm.model.training
+
+
+def test_report_fallback_chain(tmp_path):
+    """v3 reads its own root, then v2, then v1 (v2 took c5/c6/c8/c10 from v1)."""
+    import hagd.claims_report as R
+
+    for root in ("claims", "claims_v2"):
+        (tmp_path / root / "c5" / "m").mkdir(parents=True)
+    (tmp_path / "claims" / "c5" / "m" / "DONE.json").write_text('{"protocol": 2}')
+    (tmp_path / "claims" / "c5" / "m" / "result.json").write_text('{"v": 1}')
+    (tmp_path / "claims_v2" / "c1").mkdir(parents=True)
+    (tmp_path / "claims_v2" / "c1" / "DONE.json").write_text('{"protocol": 2}')
+    (tmp_path / "claims_v2" / "c1" / "result.json").write_text('{"v": 2}')
+    R._ROOT, R._FALLBACK, R._FALLBACK_ROOT = "claims_v3", ("c5", "c1"), "claims_v2"
+    try:
+        assert R._load(tmp_path, "claims/c5/m") == {"v": 1}  # two levels down
+        assert R._load(tmp_path, "claims/c1") == {"v": 2}  # one level down
+    finally:
+        R._ROOT, R._FALLBACK, R._FALLBACK_ROOT = "claims", (), "claims"

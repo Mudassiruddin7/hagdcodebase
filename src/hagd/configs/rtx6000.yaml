@@ -1,11 +1,11 @@
-# molab: one RTX PRO 6000 Blackwell (96 GB VRAM), 32 GB RAM, sessions of at most 12 h that can
+# rtx6000: one RTX PRO 6000 Blackwell (96 GB VRAM), 32 GB RAM, sessions of at most 12 h that can
 # be reclaimed early.  Every stage checkpoints to the Hub, so re-running the same command
 # in a fresh session continues where the last one stopped.
 #
 # Compared with the paper profile: smaller transcoder token budgets, and thinned layers for
 # models whose full set of transcoders does not fit next to the model in 96 GB.
 # Llama-70B runs last, in 4-bit, on the three tasks the paper reports for it (see its override below).
-run_name: molab
+run_name: rtx6000
 models: [gpt2-small, gpt2-medium, gpt2-large, pythia-1.4b, pythia-2.8b, pythia-6.9b, llama-7b, llama-13b, llama-70b]
 label_models: [pythia-70m, pythia-160m, gpt2-small]
 data: {n_train: 6000, n_discover: 192, n_val: 96, n_test: 256, batch_size: 32}
@@ -89,7 +89,6 @@ model_overrides:
 claims:
   n_val: 384
   n_test: 512
-  # "results summary (molab)", 2026-11-22: the final state of the main replication.  The first claims session
-  # (old code) retrained gpt2-small's recipe-1 adapter and replaced it on the Hub; this pins every model back
-  # to the adapter its main-run graphs, transcoders and circuits were built with.
-  adapter_revision: "3e28d2c7807fef0d4507db794e28929565fbf110"
+  # The stored task adapters are the main replication's (checked file by file against its final commit);
+  # set a Hub commit here to pin them explicitly.
+  adapter_revision: null
