@@ -175,7 +175,7 @@ out()
 # 6 -- equal-size comparison ------------------------------------------------------------------------------------
 out("## 5. Equal-size comparison over all circuits")
 out()
-rows, diffs_ap, diffs_gx, above = [], [], [], 0
+rows, diffs_ap, diffs_gx, above, draws = [], [], [], 0, []
 for m in MODELS:
     for t in TASKS:
         r = load(f"claims_v2/c14/{m}/{t}")
@@ -186,6 +186,7 @@ for m in MODELS:
         diffs_ap.append(r["hagd_phi"] - ap)
         diffs_gx.append(r["hagd_phi"] - gx)
         above += bool(ru.get("hagd_above_all"))
+        draws.append(len(ru.get("draws") or []))
         rows.append([m, t, r["nodes"], f(r["hagd_phi"], 2), f(ap, 2), f(gx, 2), f(ru["mean"], 2),
                      f(ru.get("hagd_percentile"), 2)])
 table(["Model", "Task", "nodes", "HAGD-G", "Attr. patching", "Grad x act", "Random (mean)", "percentile vs random"], rows)
@@ -201,7 +202,8 @@ def sign_p(diffs):
 for lab, dd in (("attribution patching", diffs_ap), ("grad x activation", diffs_gx)):
     k, n, p = sign_p(dd)
     out(f"- HAGD-G minus {lab}: mean {f(st.mean(dd))}; HAGD-G higher on {k} of {n} circuits (two-sided sign test p = {p:.1e})")
-out(f"- HAGD-G above all 20 random draws on {above} of {len(rows)} circuits")
+out(f"- HAGD-G above every random draw on {above} of {len(rows)} circuits "
+    f"(draws per circuit: {sorted(set(draws))}; 12 for Llama-2 13B and 8 for Llama-2 70B, 20 otherwise)")
 out()
 
 # 7 -- transfer ----------------------------------------------------------------------------------------------

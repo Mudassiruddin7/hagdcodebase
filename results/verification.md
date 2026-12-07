@@ -100,7 +100,7 @@ The Llama-2 13B discrepancy (high strict score) disappears once every position i
 
 - HAGD-G minus attribution patching: mean 0.233; HAGD-G higher on 29 of 37 circuits (two-sided sign test p = 7.5e-04)
 - HAGD-G minus grad x activation: mean 0.237; HAGD-G higher on 29 of 36 circuits (two-sided sign test p = 3.1e-04)
-- HAGD-G above all 20 random draws on 27 of 41 circuits
+- HAGD-G above every random draw on 27 of 41 circuits (draws per circuit: [8, 12, 20]; 12 for Llama-2 13B and 8 for Llama-2 70B, 20 otherwise)
 
 ## 6. Cross-architecture transfer (Eq. 11)
 
