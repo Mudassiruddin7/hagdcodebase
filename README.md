@@ -3,7 +3,7 @@
 Code for *Hierarchical Sparse Circuit Extraction from Billion-Parameter Language Models through
 Scalable Attribution Graph Decomposition* ([arXiv:2601.12879](https://arxiv.org/abs/2601.12879)).
 It finds small sets of transcoder features (circuits) that reproduce a model's behaviour on a task,
-from GPT-2 Small (124M) to Llama-2 70B, and tests every claim of the paper on held-out data.
+from GPT-2 Small (124M) to Llama-2 70B, and evaluates every circuit on held-out prompts.
 
 ```mermaid
 flowchart LR
@@ -30,10 +30,6 @@ Modular arithmetic, held-out test prompts. φ = circuit accuracy / full-model ac
 | Llama-2 13B | 13B | 280 | **0.97** | 0.00 |
 | Llama-2 70B (4-bit) | 70B | 114 | **0.88** | 0.02 |
 
-Of the paper's 19 claims, 5 are supported, 7 partly, 6 are not, and 1 cannot be tested
-([full table](https://huggingface.co/datasets/mudassiruddin/hagd/blob/main/runs/rtx6000/claims_v3/report/README.md)).
-Language-task circuits (WinoGrande, HellaSwag) do no better than random circuits of the same size.
-
 ## Run it
 
 Hardware used for every result: one **NVIDIA RTX PRO 6000 Blackwell (96 GB)**.
@@ -44,8 +40,8 @@ export HF_TOKEN=...                      # write access to the results dataset
 
 hagd run    --profile smoke              # 10-minute check on a 70M model (CPU is fine)
 hagd run    --profile rtx6000            # full replication, 9 models, resumable
-hagd claims --profile rtx6000 --v2       # claim tests with learned-gate pruning
-hagd claims --profile rtx6000 --v3       # size-budget and canonical-ACDC tests
+hagd claims --profile rtx6000 --v2       # experiments with learned-gate pruning
+hagd claims --profile rtx6000 --v3       # size-budget and canonical-ACDC experiments
 ```
 
 Every stage is saved to the Hugging Face dataset as it finishes, so a run that stops resumes
@@ -54,9 +50,13 @@ where it left off.
 | Notebook (marimo) | What it runs |
 |---|---|
 | `notebooks/01_replication.py` | transcoders, graphs, circuits, baselines, report |
-| `notebooks/02_claim_tests.py` | one experiment per paper claim (Eq. 9 pruning) |
-| `notebooks/03_claim_tests_learned_gates.py` | the same with learned-gate pruning, plus controls |
+| `notebooks/02_claim_tests.py` | evaluation experiments with Eq. 9 pruning |
+| `notebooks/03_claim_tests_learned_gates.py` | learned-gate pruning, random and leakage controls |
 | `notebooks/04_claim_tests_size_budget.py` | circuits within 347 nodes; canonical ACDC |
+
+Check every stored number on CPU, no GPU needed: `python scripts/verify_results.py` writes
+[`results/verification.md`](results/verification.md) (phi recomputation, split overlap, 95% CIs, equal-size
+baselines, leakage, transfer, runtime and VRAM, the O(n² log n) bound).
 
 ## Results data
 
@@ -65,9 +65,9 @@ where it left off.
 ```
 runs/rtx6000/
   <model>/adapter, transcoder, graphs/<task>, circuits/<task>/<method>
-  claims/      claim tests, Eq. 9 pruning
-  claims_v2/   claim tests, learned gates  (report/README.md = verdict table)
-  claims_v3/   size-budget and canonical-ACDC tests
+  claims/      evaluation experiments, Eq. 9 pruning
+  claims_v2/   evaluation experiments, learned gates
+  claims_v3/   size-budget and canonical-ACDC experiments
   report/      replication tables and figures
 ```
 
@@ -81,7 +81,7 @@ src/hagd/
   masks.py                             learned-gate pruning
   validation.py, replacement.py        necessity / sufficiency tests (Eq. 9, 10)
   baselines/                           attribution patching, ACDC (feature and canonical), exhaustive
-  claims.py, claims_report.py          claim experiments and verdict rules
+  claims.py, claims_report.py          evaluation experiments and report
   configs/                             smoke, laptop, rtx6000, paper
 ```
 

@@ -13,7 +13,7 @@ tags:
 Every artifact behind the HAGD paper
 ([arXiv:2601.12879](https://arxiv.org/abs/2601.12879), code:
 [github.com/Mudassiruddin7/hagdcodebase](https://github.com/Mudassiruddin7/hagdcodebase)):
-task adapters, transcoders, attribution graphs, circuits, claim tests and reports for nine models,
+task adapters, transcoders, attribution graphs, circuits, evaluation experiments and reports for nine models,
 GPT-2 Small to Llama-2 70B. All runs used one NVIDIA RTX PRO 6000 Blackwell (96 GB).
 
 ## Layout
@@ -24,7 +24,7 @@ GPT-2 Small to Llama-2 70B. All runs used one NVIDIA RTX PRO 6000 Blackwell (96 
 | `runs/rtx6000/<model>/transcoder` | cross-layer transcoders and their held-out evaluation |
 | `runs/rtx6000/<model>/graphs/<task>` | attribution graph (`graph.npz`) and feature statistics |
 | `runs/rtx6000/<model>/circuits/<task>/<method>` | circuit and its test-split metrics (`circuit.json`) |
-| `runs/rtx6000/claims_v2/` | claim tests with learned-gate pruning; `report/README.md` is the verdict table |
+| `runs/rtx6000/claims_v2/` | experiments with learned-gate pruning and controls |
 | `runs/rtx6000/claims_v3/` | circuits within 347 nodes; canonical ACDC |
 | `runs/rtx6000/report/` | replication tables and figures |
 
