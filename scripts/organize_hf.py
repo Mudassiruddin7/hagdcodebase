@@ -39,21 +39,26 @@ def main() -> None:
              if getattr(f, "blob_id", None) is not None]
     lfs = [f.path for f in files if getattr(f, "lfs", None) is not None]
     text = [f.path for f in files if getattr(f, "lfs", None) is None]
-    print(f"{len(files)} files under {src}: {len(lfs)} large (server-side copy), {len(text)} text (re-upload)")
+    done = set(api.list_repo_files(REPO, repo_type="dataset"))  # resume: skip what an earlier run already moved
+    lfs = [p for p in lfs if dst + p[len(src):] not in done]
+    text = [p for p in text if dst + p[len(src):] not in done]
+    print(f"{len(files)} files under {src}; still to move: {len(lfs)} large (server-side copy), {len(text)} text (re-upload)")
     if not args.apply:
         print("dry run - add --apply to rename and upload the dataset card")
         return
     for part in chunks(lfs, 400):
         api.create_commit(REPO, repo_type="dataset", commit_message=f"Move results to {dst}",
                           operations=[CommitOperationCopy(p, dst + p[len(src):]) for p in part])
+        print(f"copied {len(part)} large files")
     tmp = Path(".hf_rename")
-    for part in chunks(text, 400):
+    for i, part in enumerate(chunks(text, 200)):
         ops = []
         for p in part:
             local = Path(hf_hub_download(REPO, p, repo_type="dataset", local_dir=tmp, token=api.token))
             data = local.read_bytes().replace(old.encode(), NEW.encode())
             ops.append(CommitOperationAdd(path_in_repo=dst + p[len(src):], path_or_fileobj=data))
         api.create_commit(REPO, repo_type="dataset", commit_message=f"Move results to {dst}", operations=ops)
+        print(f"uploaded text files {i * 200 + len(part)} / {len(text)}")
     api.create_commit(REPO, repo_type="dataset", commit_message=f"Remove {src}",
                       operations=[CommitOperationDelete(path_in_repo=src, is_folder=True)])
     api.upload_file(path_or_fileobj=str(CARD), path_in_repo="README.md", repo_id=REPO, repo_type="dataset",
